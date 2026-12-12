@@ -782,6 +782,29 @@ end
     throw(ArgumentError("zstd: block decompressed size exceeds maximum (128 KB)"))
 end
 
+# A reverse bitstream read the way libzstd's BIT_DStream reads it: an 8-byte
+# window loaded from `ptr`, and how many of its bits, from the top, have been
+# consumed. Reloading moves the window down by whole consumed bytes and loads
+# it again, so the only state carried from one read to the next is a pointer
+# and a count; the bits themselves come straight from memory. Once the window
+# reaches the start of the stream it stays there, and reading past the end
+# makes `consumed` exceed 64, which the caller checks.
+@inline function _bitd_reload(bits::UInt64, consumed::Int, ptr::Ptr{UInt8}, start::Ptr{UInt8})
+    consumed > 64 && return bits, consumed, ptr
+    if ptr ≥ start + 8
+        ptr -= consumed >> 3
+        return ltoh(unsafe_load(Ptr{UInt64}(ptr))), consumed & 7, ptr
+    end
+    ptr == start && return bits, consumed, ptr
+    nb = min(consumed >> 3, Int(ptr - start))
+    ptr -= nb
+    return ltoh(unsafe_load(Ptr{UInt64}(ptr))), consumed - 8nb, ptr
+end
+
+# The next `n` bits (0 ≤ n ≤ 63), without consuming them.
+@inline _bitd_peek(bits::UInt64, consumed::Int, n::Int) =
+    Int(((bits << (consumed & 63)) >>> 1) >>> ((63 - n) & 63))
+
 # Decode and execute the sequences section in a single pass, so the sequence values never
 # reach memory.
 #
@@ -797,60 +820,64 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
     rep      = state.rep
     dict     = state.dict_content
     dict_len = length(dict)
+    # Raw pointers to the tables, the output and the literals, taken once. The
+    # copies below store through raw pointers, which LLVM must assume can change
+    # any object; reaching the tables and arrays through their objects would
+    # reload each object's fields after every copy, on the loop's critical path.
+    ll_src = _entry_source(ll_tab)
+    ml_src = _entry_source(ml_tab)
+    of_src = _entry_source(of_tab)
+    outp   = pointer(out)
+    litp   = pointer(literals)
+    # Carry on from where `rb` is, in the window form above: the bits consumed
+    # so far, counted from the top of the stream's last 8 bytes (a stream
+    # shorter than that counts as zero-padded at the top).
+    seq_data = rb.data
+    len      = length(seq_data)
+    start    = pointer(seq_data)
+    consumed = 8 * (len - rb.pos) - rb.nbits
+    if len ≥ 8
+        bptr = start + (len - 8)
+        bits = ltoh(unsafe_load(Ptr{UInt64}(bptr)))
+    else
+        bptr = start
+        bits = UInt64(0)
+        for j in 0:len - 1
+            bits |= UInt64(unsafe_load(start + j)) << (8j)
+        end
+        consumed += 8 * (8 - len)
+    end
 
-    @inbounds for i in 1:num_seqs
+    GC.@preserve ll_tab ml_tab of_tab out literals seq_data @inbounds for i in 1:num_seqs
         # One packed entry per table carries this state's value baseline, its
-        # extra-bit count, and its state transition, so each table is a single
-        # bounds-checked load.
-        ll_e = dist_table_entry(ll_tab, ll_state)
-        ml_e = dist_table_entry(ml_tab, ml_state)
-        of_e = dist_table_entry(of_tab, of_state)
+        # extra-bit count, and its state transition, so each table is a single load.
+        ll_e = _entry_at(ll_src, ll_state)
+        ml_e = _entry_at(ml_src, ml_state)
+        of_e = _entry_at(of_src, of_state)
 
         of_n  = _fse_add(of_e) # offset codes are their own extra-bit count
         ml_n  = _fse_add(ml_e)
         ll_n  = _fse_add(ll_e)
 
-        # State-transition widths (skip on last sequence)
+        # After a reload at least 57 bits are available: enough for the
+        # offset and match length extra bits (at most 31 + 16), and, unless
+        # all three extra-bit counts sum past 31, for the literal length's and
+        # the three state transitions' (at most 9 + 9 + 8) as well.
+        bits, consumed, bptr = _bitd_reload(bits, consumed, bptr, start)
+        of_extra = _bitd_peek(bits, consumed, of_n); consumed += of_n
+        ml_extra = _bitd_peek(bits, consumed, ml_n); consumed += ml_n
+        if of_n + ml_n + ll_n > 31
+            bits, consumed, bptr = _bitd_reload(bits, consumed, bptr, start)
+        end
+        ll_extra = _bitd_peek(bits, consumed, ll_n); consumed += ll_n
+
         update = i < num_seqs
-        ll_nb = update ? _fse_nb(ll_e) : 0
-        ml_nb = update ? _fse_nb(ml_e) : 0
-        of_nb = update ? _fse_nb(of_e) : 0
-
-        total_n = of_n + ml_n + ll_n + ll_nb + ml_nb + of_nb
-
-        # Read in batches for optimal ILP
-        if total_n ≤ 57
-            # Fast path: a single refill guarantees ≥ 57 bits available.
-            rb.nbits < total_n && refill!(rb)
-            rb.nbits ≥ total_n || _throw_seq_bitstream()
-
-            # Cumulative bit offsets into the frozen snapshot
-            c_ml  = of_n
-            c_ll  = c_ml + ml_n
-            c_llb = c_ll + ll_n
-            c_mlb = c_llb + ll_nb
-            c_ofb = c_mlb + ml_nb
-
-            bits     = rb.bits
-            of_extra = Int(ifelse(of_n  > 0, _shr(bits,              64 - of_n ), 0))
-            ml_extra = Int(ifelse(ml_n  > 0, _shr(_shl(bits, c_ml ), 64 - ml_n ), 0))
-            ll_extra = Int(ifelse(ll_n  > 0, _shr(_shl(bits, c_ll ), 64 - ll_n ), 0))
-            ll_bits  = Int(ifelse(ll_nb > 0, _shr(_shl(bits, c_llb), 64 - ll_nb), 0))
-            ml_bits  = Int(ifelse(ml_nb > 0, _shr(_shl(bits, c_mlb), 64 - ml_nb), 0))
-            of_bits  = Int(ifelse(of_nb > 0, _shr(_shl(bits, c_ofb), 64 - of_nb), 0))
-
-            # Single bulk consume
-            rb.bits   = bits << total_n
-            rb.nbits -= total_n
-
+        if update
+            ll_bits = _bitd_peek(bits, consumed, _fse_nb(ll_e)); consumed += _fse_nb(ll_e)
+            ml_bits = _bitd_peek(bits, consumed, _fse_nb(ml_e)); consumed += _fse_nb(ml_e)
+            of_bits = _bitd_peek(bits, consumed, _fse_nb(of_e)); consumed += _fse_nb(of_e)
         else
-            # Slow path: large offset (of_code > ~20); sequential reads.
-            of_extra = Int(read(rb, of_n ))
-            ml_extra = Int(read(rb, ml_n))
-            ll_extra = Int(read(rb, ll_n))
-            ll_bits  = Int(read(rb, ll_nb))
-            ml_bits  = Int(read(rb, ml_nb))
-            of_bits  = Int(read(rb, of_nb))
+            ll_bits = ml_bits = of_bits = 0
         end
 
         # Baselines come from the entries. The offset baseline is
@@ -874,11 +901,12 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
         wpos - 1 + ll + ml ≤ block_limit || _throw_block_output(wpos - 1 + ll + ml, out_limit)
 
         # Copy ll literal bytes. out and literals are distinct arrays so no overlap is possible.
-        if ll > 0
-            GC.@preserve out literals _wildcopy16!(pointer(out, wpos), pointer(literals, lit_pos), ll)
-            wpos    += ll
-            lit_pos += ll
-        end
+        # Always copy the first 16 literal bytes: ll ≤ 16 is the common case,
+        # and an unconditional copy spares a hard-to-predict branch on ll.
+        vstore(vload(Vec{16, UInt8}, litp + (lit_pos - 1)), outp + (wpos - 1))
+        ll > 16 && _wildcopy16!(outp + (wpos + 15), litp + (lit_pos + 15), ll - 16)
+        wpos    += ll
+        lit_pos += ll
 
         # Determine actual offset from repeat-offset table
         # of is the raw Offset_Value; 1/2/3 are repeat codes, ≥4 is a new offset.
@@ -940,28 +968,32 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
                 # Non-overlapping match. For short copies, _wildcopy16! avoids the
                 # libc memcpy FFI call; for larger copies memcpy wins (wider SIMD).
                 if ml ≤ 64
-                    GC.@preserve out _wildcopy16!(pointer(out, wpos), pointer(out, match_pos), ml)
+                    _wildcopy16!(outp + (wpos - 1), outp + (match_pos - 1), ml)
                 else
-                    GC.@preserve out Base.memcpy(pointer(out, wpos), pointer(out, match_pos), ml)
+                    Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), ml)
                 end
             elseif offset == 1
                 # Single-byte repeat: fill
-                fill!(view(out, wpos:wpos+ml-1), out[match_pos])
+                ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), outp + (wpos - 1), unsafe_load(outp + (match_pos - 1)), ml)
             else
                 # Overlapping repeat pattern: copy base pattern once, then
                 # keep doubling by copying already-written output. Each
                 # memcpy is non-overlapping (filled bytes precede dest).
-                GC.@preserve out Base.memcpy(pointer(out, wpos), pointer(out, match_pos), offset)
+                Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), offset)
                 filled = offset
                 while filled < ml
                     to_copy = min(filled, ml - filled)
-                    GC.@preserve out Base.memcpy(pointer(out, wpos + filled), pointer(out, wpos), to_copy)
+                    Base.memcpy(outp + (wpos - 1 + filled), outp + (wpos - 1), to_copy)
                     filled += to_copy
                 end
             end
             wpos += ml
         end
     end
+
+    # Reading past the end of the stream shows only now, as more bits
+    # consumed than the window holds; what was decoded from them is discarded.
+    consumed > 64 && _throw_seq_bitstream()
 
     # Publish the repeat offsets once, after the whole block.
     state.rep = rep
