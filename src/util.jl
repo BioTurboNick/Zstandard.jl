@@ -9,6 +9,14 @@
 @inline _shr(x::Vec{X, UInt64}, n::Int64)         where X = x >>> (n & Int64(63))
 @inline _shr(x::Vec{X, UInt64}, n::Vec{X, Int64}) where X = x >>> (n & 63)
 
+# Return x unchanged, through an empty inline-assembly statement that LLVM
+# cannot see into. It costs nothing at run time, but stops LLVM's SLP
+# vectorizer from packing independent scalar chains into one vector register.
+# Use it where that packing is slower than the scalar code.
+@inline _opaque(x::UInt64) = Base.llvmcall("""
+    %2 = call i64 asm "", "=r,0"(i64 %0)
+    ret i64 %2""", UInt64, Tuple{UInt64}, x)
+
 # Little-endian loads
 @inline _le64(d, i) = GC.@preserve d ltoh(unsafe_load(Ptr{UInt64}(pointer(d, i))))
 @inline _le32(d, i) = GC.@preserve d ltoh(unsafe_load(Ptr{UInt32}(pointer(d, i))))
