@@ -17,10 +17,19 @@
 # Every implementation's output is checked against the original data before it
 # is timed; a mismatch or error is reported and that cell is left out.
 # Times are medians. Throughput is in MB/s (2^20 bytes) of decompressed output.
+#
+# The text and binary corpora come from the newest released Julia installed on
+# this machine, not the Julia running the benchmark, so runs under different
+# Julia versions decode the same data (see corpus_install in common.jl).
+# The data are encoded with the same libzstd under every Julia version too:
+# Project.toml pins Zstd_jll to the version that the newest Julia ships as a
+# standard library (1.5.7 in Julia 1.13); update the pin when that changes.
 
 using Pkg
 Pkg.activate(@__DIR__)
-Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..", "..")))
+# Julia 1.11+ finds ZstdInflate through [sources] in Project.toml; 1.10 ignores
+# that section and needs it developed into the manifest.
+VERSION < v"1.11" && Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..", "..")))
 Pkg.instantiate()
 
 using ZstdInflate
@@ -29,8 +38,6 @@ using CodecZstd
 using CodecZstd: ZstdDecompressor, ZstdDecompressorStream, ZstdCompressorStream, LibZstd
 using Chairmarks
 using Statistics: median
-using StatsBase: sample, Weights
-using Random
 using Printf
 
 # ----------------------------------------------------------------
@@ -110,7 +117,7 @@ function all_datasets()
     # Synthetic: each kind at three sizes, streamed at level 3 (no content size).
     for (sz, n) in SIZES, (kind, gen, _) in KINDS
         push!(ds, Dataset(:synthetic, "$sz $kind",
-                          () -> (x = seeded(gen, n); (x, encode_stream(x)))))
+                          () -> (x = gen(n); (x, encode_stream(x)))))
     end
 
     # Realistic corpora at several levels; the same inputs as Zstandard.jl's
@@ -125,7 +132,7 @@ function all_datasets()
 
     # Frame format: the same data with and without a recorded content size,
     # and with a content checksum.
-    huff10 = () -> cached(() -> seeded(huffman_compressible, 10_000_000), "huffman 10MB")
+    huff10 = () -> cached(() -> huffman_compressible(10_000_000), "huffman 10MB")
     for (base, raw) in (("text 4MB L3", text4), ("huffman 10MB L3", huff10))
         push!(ds, Dataset(:frames, "$base / no size",    () -> (x = raw(); (x, encode_stream(x)))))
         push!(ds, Dataset(:frames, "$base / size",       () -> (x = raw(); (x, encode_oneshot(x)))))
@@ -308,6 +315,7 @@ function environment_lines()
         "Zstandard=$(pkgversion(Zstandard))",
         "CodecZstd=$(pkgversion(CodecZstd))",
         "libzstd=$(unsafe_string(LibZstd.ZSTD_versionString()))",
+        "corpus=$(corpus_label(corpus_install()))",
     ]
 end
 
