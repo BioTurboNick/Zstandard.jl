@@ -1013,8 +1013,10 @@ end
     @test vcat(a, c, rest) == data
     close(s)
 
-    # Marking pins memory: retained buffer must not shrink while marked, even
-    # past a small window, then must shrink again after unmark + compaction.
+    # Marking pins memory: retained output must not be dropped while marked,
+    # even past a small window, then must be dropped again after unmark +
+    # compaction. (Retained output is everything before wpos; the buffer's
+    # length is only ever grown, so it says nothing about retention.)
     Random.seed!(15)
     big = rand(UInt8, 3_000_000) .& 0x07
     c2 = compress_opts(big; windowlog=10)
@@ -1025,12 +1027,12 @@ end
     while position(s2) < 2_000_000
         readbytes!(s2, chunk, 8192)
     end
-    @test length(s2.out) > 1_500_000   # nothing dropped since the mark
+    @test s2.wpos > 1_500_000          # nothing dropped since the mark
     unmark(s2)
     while !eof(s2)
         readbytes!(s2, chunk, 8192)
     end
-    @test length(s2.out) < 500_000     # compaction resumes once unmarked
+    @test s2.wpos < 500_000            # compaction resumes once unmarked
     close(s2)
 
     # seekstart rewinds and replays identically
@@ -1272,4 +1274,75 @@ end
         @test !isempty(asm)
         @test !occursin("gather", asm)
     end
+end
+
+# ------------------------------------------------------------------
+# Without a Frame_Content_Size, the output is sized from the block headers and
+# grows by doubling past that estimate.
+# ------------------------------------------------------------------
+@testset "Output sizing without Frame_Content_Size" begin
+    first_block(frame) = last(ZstdInflate._read_frame_header(frame, 5, nothing))
+    # (room, output) for a frame's blocks.
+    estimate(frame) = ZstdInflate._frame_output_estimate(frame, first_block(frame),
+                                                         first(ZstdInflate._read_frame_header(frame, 5, nothing)))[1:2]
+    B = ZstdInflate.ZSTD_BLOCKSIZE_MAX
+
+    # Raw blocks count exactly.
+    rnd = rand(Xoshiro(7), UInt8, 300_000)
+    frame = compress_no_fcs(rnd)
+    @test estimate(frame) == (length(rnd), length(rnd))
+    @test inflate_zstd(frame) == rnd
+
+    hdr = UInt8[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x50]   # magic, FHD (no FCS), 1 MiB window
+    header(bsize, btype, last) = (h = (bsize << 3) | (btype << 1) | last;
+                                  UInt8[h & 0xff, (h >> 8) & 0xff, h >> 16])
+
+    # A compressed block of literals alone (here 5 raw literals and no
+    # sequences section) produces exactly its literals.
+    lits = vcat(hdr, header(6, 2, 1), UInt8[5 << 3], fill(0x61, 5))
+    @test estimate(lits) == (5, 5)
+    @test inflate_zstd(lits) == fill(0x61, 5)
+
+    # A compressed block with sequences needs room for a whole block, and is
+    # taken to produce its literals plus at most 64 times its size plus 4 KiB.
+    bsize = 10
+    seqs = vcat(UInt8[5 << 3], fill(0x61, 5), UInt8[0x01], zeros(UInt8, 3))  # 1 sequence
+    forged = vcat(hdr, header(bsize, 2, 1), seqs)
+    @test estimate(forged) == (B, 5 + 64 * bsize + 4096)
+
+    # Room covers the last such block on top of what the blocks before it produce.
+    raw_size = 130_000
+    two = vcat(hdr, header(bsize, 2, 0), seqs, header(raw_size, 0, 1), zeros(UInt8, raw_size))
+    @test estimate(two) == (5 + 64 * bsize + 4096 + raw_size, 5 + 64 * bsize + 4096 + raw_size)
+    two = vcat(hdr, header(raw_size, 0, 0), zeros(UInt8, raw_size), header(bsize, 2, 1), seqs)
+    @test estimate(two) == (raw_size + B, raw_size + 5 + 64 * bsize + 4096)
+
+    # Truncated and reserved headers end the estimate quietly; decoding reports them.
+    @test estimate(forged[1:end-1]) == (0, 0)
+    reserved = copy(forged); reserved[7] |= 0x06       # block type 3
+    @test estimate(reserved) == (0, 0)
+    bad_lits = copy(forged); bad_lits[10] = 0xff       # literals larger than the block
+    @test estimate(bad_lits) == (0, 0)
+    @test_throws ArgumentError inflate_zstd(forged[1:end-1])
+
+    # The whole-input estimate adds up frames, counting declared sizes exactly.
+    @test ZstdInflate._input_output_estimate(vcat(frame, lits, compress(rnd)), nothing) ==
+          2 * length(rnd) + 5
+    @test ZstdInflate._input_output_estimate(vcat(lits, forged), nothing) == 5 + B
+    @test ZstdInflate._input_output_estimate(UInt8[0x00, 0x01], nothing) == 0
+
+    # Output far beyond the estimate (ratio well over 64) grows as it decodes.
+    zeros_then_text = vcat(zeros(UInt8, 3_000_000), Vector{UInt8}(long_string), zeros(UInt8, 1_000_000))
+    frame = compress_no_fcs(zeros_then_text)
+    @test estimate(frame)[2] < length(zeros_then_text)
+    @test inflate_zstd(frame) == zeros_then_text
+    @test open(InflateZstdStream, IOBuffer(frame)) do s
+        read(s)
+    end == zeros_then_text
+
+    # Concatenated frames of each kind append correctly.
+    parts = [zeros_then_text, rnd, Vector{UInt8}(long_string)]
+    cat = vcat(compress_no_fcs(parts[1]), compress(parts[2]), compress_opts(parts[3]))
+    @test inflate_zstd(cat; nthreads = 1) == vcat(parts...)
+    @test inflate_zstd(cat; nthreads = 2) == vcat(parts...)
 end

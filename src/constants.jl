@@ -94,11 +94,13 @@ const _FSE_MAX_TABLE = 512 # 1 << max accuracy_log (9 for LL/ML, 8 for OF)
 const _HUF_MAX_TABLE = 1 << HUFTABLE_LOG_MAX # largest possible Huffman decode table (2048 entries)
 const _HUF_MAX_SYMBOLS = 256 # one weight per possible byte value
 
-# Ceiling on the compression ratio used to size the output buffer when a frame
-# declares no Frame_Content_Size (see _decompress_frame!). Bounds how far a
-# misleading prefix can inflate the reservation; ratios above it just grow the
-# buffer again, as before.
-const _GROWTH_RATIO_CLAMP = 8
+# When a frame declares no Frame_Content_Size, its output is estimated from the
+# block headers (see _frame_output_estimate): a compressed block counts as at
+# most this many times its compressed size, plus _ESTIMATE_BLOCK_EXTRA bytes,
+# and never more than a whole block. This keeps a few forged header bytes from
+# claiming gigabytes; output past the estimate grows the buffer as it decodes.
+const _ESTIMATE_RATIO_MAX = 64
+const _ESTIMATE_BLOCK_EXTRA = 4096
 
 # Stand-in for "no dictionary content". Shared because it stays empty.
 const EMPTY_DICT_CONTENT = UInt8[]
