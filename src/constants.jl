@@ -74,8 +74,10 @@ const HUFTABLE_LOG_MAX = 11
 # Slack bytes appended beyond the valid content of the literals and output
 # buffers. wildcopy16 copies in 16-byte chunks; a copy starting at the last
 # valid byte can over-read/over-write 15 bytes past the end, so those bytes
-# must be allocated.
-const WILDCOPY_SLACK = 15
+# must be allocated. The sequence loop copies 16 literal bytes even when a
+# sequence has none, possibly starting just past the last literal, which
+# takes one byte more.
+const WILDCOPY_SLACK = 16
 
 # Ceiling for window_size before it is narrowed to a native Int. The spec allows windows
 # up to (1 << 41) + 7 * (1 << 38), and on a 32-bit build (Int == Int32) that is many orders
