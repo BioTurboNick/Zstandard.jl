@@ -14,7 +14,9 @@
 
 using Pkg
 Pkg.activate(@__DIR__)
-Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..", "..")))
+# Julia 1.11+ finds ZstdInflate through [sources] in Project.toml; 1.10 ignores
+# that section and needs it developed into the manifest.
+VERSION < v"1.11" && Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..", "..")))
 Pkg.instantiate()
 
 using ZstdInflate
@@ -22,8 +24,6 @@ import Zstandard
 using CodecZstd
 using CodecZstd: ZstdCompressorStream, LibZstd
 using Chairmarks
-using StatsBase: sample, Weights
-using Random
 using Printf
 
 include(joinpath(@__DIR__, "common.jl"))
@@ -94,7 +94,7 @@ function main(args)
     filters = filter(a -> !startswith(a, "--"), args)
     text4 = julia_sources()[1:4 << 20]
     cases = [
-        ("huffman 10MB L3", () -> encode_stream(seeded(huffman_compressible, 10_000_000))),
+        ("huffman 10MB L3", () -> encode_stream(huffman_compressible(10_000_000))),
         ("text 4MB L1",     () -> encode_stream(text4; level = 1)),
         ("text 4MB L3",     () -> encode_stream(text4; level = 3)),
         ("text 4MB L19",    () -> encode_stream(text4; level = 19)),
@@ -102,6 +102,7 @@ function main(args)
     ]
     isempty(filters) || filter!(c -> any(f -> occursin(f, c[1]), filters), cases)
 
+    println("Corpus: ", corpus_label(corpus_install()))
     println("Literals stage (MB/s of literals) and Huffman table building (us per block),")
     println("ZstdInflate.jl vs Zstandard.jl; ratio = ZstdInflate time / Zstandard.jl time\n")
     @printf("%-16s %6s %11s | %10s %10s %6s | %8s %8s %6s %10s\n", "dataset", "blocks", "literals",

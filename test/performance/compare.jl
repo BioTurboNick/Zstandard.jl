@@ -40,9 +40,16 @@ function main(args)
     println("after:  ", args[2])
     foreach(l -> println("  ", l), meta_b)
     envkeys(m) = filter(l -> startswith(l, "julia=") || startswith(l, "cpu=") ||
-                             startswith(l, "threads="), m)
+                             startswith(l, "threads=") ||
+                             startswith(l, "corpus=") ||
+                             startswith(l, "libzstd="), m)
     envkeys(meta_a) == envkeys(meta_b) ||
-        @warn "The runs differ in Julia version, CPU or thread count; changes are not only the code's."
+        @warn "The runs differ in Julia version, CPU, thread count, corpus or libzstd; changes are not only the code's."
+
+    # Rows alternate between modes; show each (section, mode) group together,
+    # keeping the order in which groups and rows first appear.
+    groups = unique((k[1], k[3]) for k in order)
+    order = [k for g in groups for k in order if (k[1], k[3]) == g]
 
     w = maximum(k -> length(k[2]), order; init = 7)
     current = ("", "")
