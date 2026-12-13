@@ -147,6 +147,7 @@ footer p{max-width:80ch;margin:0 0 8px}
   <p>Averages are geometric means over the datasets measured at every step, so a large change on a few small inputs moves them noticeably; the per-dataset chart shows what they average over. A dataset added to the suite later appears in the per-dataset chart without a ring.</p>
   <p>libzstd never allocates its output: the caller sizes the buffer. The benchmark calls it as a caller holding only the compressed bytes must, sizing the buffer with ZSTD_decompressBound (exact when every frame records its size, every block at its maximum otherwise) and shrinking it to the decoded length without a copy. Runs saved before this method was adopted handed libzstd the true size instead. libzstd's code is the same at every step, so every step is compared with the latest run's libzstd, and the table's start column for libzstd may come from the old method.</p>
   <p>Allocation is the bytes a call allocates in the median sample, as Chairmarks reports them, over the size of the decompressed output.</p>
+  <p>Streaming runs saved before the benchmark timed many calls per sample timed one call per sample, to the clock's 100 ns resolution on Windows, so their streaming times for 1 KB inputs are rounded to 100 ns and move in steps of about 20%.</p>
   <p>Commit hashes are the ones each step was measured at; the branches have since been rebased, so the same changes now carry other hashes.</p>
 </div></footer>
 
