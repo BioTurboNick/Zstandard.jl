@@ -109,6 +109,27 @@ function reset!(state::DecompressState, dict::Union{ZstdDict, Nothing})
     return state
 end
 
+const _NO_INPUT = _dummy_rbr_view()
+
+# Point every reader in `state` away from the input it last decoded, and drop
+# the dictionary, so a state waiting in the scratch pool does not keep either
+# alive. Only `data` is replaced: every reader is `reinit!`-ed before its next
+# use, so the rest of its fields do not matter here.
+function _forget_input!(state::DecompressState)
+    reset!(state, nothing)
+    v = _NO_INPUT
+    state.rb_seq.data  = v
+    state.rb_lit1.data = v
+    state.fbr.data     = v
+    h = state.huf4
+    h.rb4x.data = (v, v, v, v)
+    h.rbA.data  = (v, v)
+    h.rbB.data  = (v, v)
+    h.s1.data = v; h.s2.data = v; h.s3.data = v; h.s4.data = v
+    h.ra_ia.data = v; h.ra_ib.data = v; h.rb_2b.data = v; h.rb_ic2.data = v
+    return state
+end
+
 """
     inflate_zstd(data::Vector{UInt8}; dict = nothing, nthreads = Threads.nthreads()) -> Vector{UInt8}
 
@@ -162,18 +183,26 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
     # that concatenated frames do not regrow `out` repeatedly; shrunk to fit at end.
     pos = 1
     out = sizehint!(UInt8[], _input_output_estimate(data, d) + WILDCOPY_SLACK)
-    # One state for every frame in the input. `reset!` inside _decompress_frame!
+    # One state for every frame in the input, borrowed from the pool that
+    # InflateZstdStream also uses (streaming.jl): building a fresh one costs
+    # more than decoding a small input. `reset!` inside _decompress_frame!
     # applies the dictionary, so this does not need the dictionary constructor.
-    frame_state = DecompressState()
-    while pos ≤ length(data)
-        magic = _read_magic(data, pos)
-        if _is_skippable(magic)
-            pos = _skip_frame(data, pos)
-        elseif magic == ZSTD_MAGIC
-            pos = _decompress_frame!(data, pos, out, d, frame_state)
-        else
-            throw(ArgumentError("zstd: invalid magic number 0x$(string(magic, base=16))"))
+    sc = _take_scratch!()
+    sc === nothing && (sc = StreamScratch(UInt8[], UInt8[], UInt8[], DecompressState()))
+    try
+        while pos ≤ length(data)
+            magic = _read_magic(data, pos)
+            if _is_skippable(magic)
+                pos = _skip_frame(data, pos)
+            elseif magic == ZSTD_MAGIC
+                pos = _decompress_frame!(data, pos, out, d, sc.state)
+            else
+                throw(ArgumentError("zstd: invalid magic number 0x$(string(magic, base=16))"))
+            end
         end
+    finally
+        _forget_input!(sc.state)
+        _give_scratch!(sc)
     end
     _trim_capacity!(out)
     return out

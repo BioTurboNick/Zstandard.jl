@@ -881,6 +881,58 @@ end
 end
 
 # ------------------------------------------------------------------
+# inflate_zstd borrows its DecompressState from the same pool
+# ------------------------------------------------------------------
+@testset "One-shot calls share the scratch pool" begin
+    Z = ZstdInflate
+    Random.seed!(17)
+    x = rand(UInt8, 20_000) .& 0x0f
+    c = compress(x)
+
+    Z.empty_scratch_pool!()
+    Z._SCRATCH_INFLIGHT[] = 0
+    Z._SCRATCH_PEAK[]     = 0
+    for _ in 1:20
+        @test inflate_zstd(c; nthreads = 1) == x
+    end
+    @test Z._SCRATCH_INFLIGHT[] == 0
+    @test 1 ≤ length(Z._SCRATCH_POOL) ≤ 2    # reused, not rebuilt every call
+
+    # A state waiting in the pool must not keep the caller's input alive.
+    # Each reader points into the input while decoding; returning the state
+    # must point them all away again.
+    readers(st) = (st.rb_seq, st.rb_lit1, st.fbr, st.huf4.s1, st.huf4.s2,
+                   st.huf4.s3, st.huf4.s4, st.huf4.ra_ia, st.huf4.ra_ib,
+                   st.huf4.rb_2b, st.huf4.rb_ic2)
+    tuples(st) = (st.huf4.rb4x.data..., st.huf4.rbA.data..., st.huf4.rbB.data...)
+    for sc in Z._SCRATCH_POOL
+        st = sc.state
+        @test all(parent(r.data) !== c for r in readers(st))
+        @test all(parent(d) !== c for d in tuples(st))
+        @test st.dict_content === Z.EMPTY_DICT_CONTENT
+    end
+
+    # A call that fails part way through still returns its state, and the next
+    # call decodes correctly from it.
+    bad = copy(c); bad[end - 8:end] .= 0xff
+    for _ in 1:5
+        try inflate_zstd(bad; nthreads = 1) catch end
+    end
+    @test Z._SCRATCH_INFLIGHT[] == 0
+    @test inflate_zstd(c; nthreads = 1) == x
+
+    # Concurrent calls each take their own state.
+    xs = [rand(UInt8, rand(1:50_000)) .& 0x07 for _ in 1:32]
+    cs = compress.(xs)
+    outs = Vector{Vector{UInt8}}(undef, length(cs))
+    @sync for i in eachindex(cs)
+        Threads.@spawn outs[i] = inflate_zstd(cs[i]; nthreads = 1)
+    end
+    @test outs == xs
+    @test Z._SCRATCH_INFLIGHT[] == 0
+end
+
+# ------------------------------------------------------------------
 # Scratch pool lifecycle: trim bound, largest-first eviction, idle decay
 # ------------------------------------------------------------------
 @testset "Scratch pool lifecycle" begin
