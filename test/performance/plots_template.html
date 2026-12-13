@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ZstdInflate benchmarks</title>
-<meta name="claude:search" content="Benchmark charts for ZstdInflate.jl, a pure-Julia Zstandard decompressor, compared with Zstandard.jl, CodecZstd and libzstd. Shows per-dataset speed against a chosen comparator library, how each optimization changed it, and throughput beside libzstd, with switches for Julia version, in-memory or streaming decoding, and the library compared against. Performance report, benchmark dashboard.">
+<meta name="claude:search" content="Benchmark charts for ZstdInflate.jl, a pure-Julia Zstandard decompressor, compared with Zstandard.jl, CodecZstd and libzstd. Shows per-dataset speed against a chosen comparator library, how each optimization changed it, throughput beside libzstd, and bytes allocated per call, with switches for Julia version, in-memory or streaming decoding, and the library compared against. Performance report, benchmark dashboard.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
@@ -128,6 +128,14 @@ footer p{max-width:80ch;margin:0 0 8px}
     <div id="abs"></div>
   </section>
 
+  <section id="sec-alloc">
+    <h2>Memory allocated per call</h2>
+    <p class="sub" id="s-alloc"></p>
+    <div class="key" id="k-alloc"></div>
+    <div class="axis" id="ax-alloc"><i></i><div></div></div>
+    <div id="alloc"></div>
+  </section>
+
   <details>
     <summary>Every measurement for the selected version and mode</summary>
     <div class="scroll"><table id="tbl"></table></div>
@@ -136,7 +144,9 @@ footer p{max-width:80ch;margin:0 0 8px}
 
 <footer><div class="wrap" id="foot">
   <p>Throughput is MiB of decompressed output per second, the median of the samples one run takes in 1 second. Each step is a single run per Julia version, not replicates. Run to run, the libraries that did not change move by up to ±10%, and by up to ±25% on 1 KB inputs: smaller differences are noise.</p>
-  <p>Averages are geometric means over datasets, so a large change on a few small inputs moves them noticeably; the per-dataset chart shows what they average over.</p>
+  <p>Averages are geometric means over the datasets measured at every step, so a large change on a few small inputs moves them noticeably; the per-dataset chart shows what they average over. A dataset added to the suite later appears in the per-dataset chart without a ring.</p>
+  <p>Allocation is the bytes a call allocates in the median sample, as Chairmarks reports them, over the size of the decompressed output. libzstd is called with an output buffer already sized, so its figure is that buffer alone.</p>
+  <p>Commit hashes are the ones each step was measured at; the branches have since been rebased, so the same changes now carry other hashes.</p>
 </div></footer>
 
 <div id="tip" role="tooltip"></div>
@@ -155,6 +165,10 @@ const mib = (sec, ds, m, impl, ns) => { const i = idx.get([sec, ds, m, impl].joi
 const fmtR = r => r >= 10 ? r.toFixed(0) + '×' : r.toFixed(2) + '×';
 const fmtM = x => x >= 1000 ? Math.round(x).toLocaleString('en-US') : x >= 100 ? x.toFixed(0) : x.toFixed(1);
 const gmean = a => Math.exp(a.reduce((s, x) => s + Math.log(x), 0) / a.length);
+// Bytes allocated per call; null where a step's run did not record them.
+const al = (v, s, sec, ds, m, impl) => { const i = idx.get([sec, ds, m, impl].join('|')); return i == null || !D.alloc ? null : D.alloc[v][s][i]; };
+const outB = (sec, ds, m, impl) => D.keys[idx.get([sec, ds, m, impl].join('|'))][4];
+const fmtB = b => b >= 2 ** 20 ? (b / 2 ** 20).toFixed(1) + ' MiB' : b >= 1024 ? (b / 1024).toFixed(0) + ' KiB' : b + ' B';
 let st = {v: VERSIONS[0], m: 'memory', c: 'Zstandard.jl'};
 try { Object.assign(st, JSON.parse(localStorage.getItem('zi-bench') || '{}')); } catch (e) {}
 if (!VERSIONS.includes(st.v)) st.v = VERSIONS[0];
@@ -176,17 +190,20 @@ function pairs(m, c = cmp()) {
   return out;
 }
 const speed = (v, s, p, m) => { const a = t(v, s, p.sec, p.ds, m, p.a), b = t(v, s, p.sec, p.ds, m, p.b); return a && b ? b / a : null; };
+// Averages across steps use only the datasets every step measured, so that
+// adding or renaming a dataset does not move them.
+const tracked = (ps, m) => ps.filter(p => STAGES.every(([s]) => speed(st.v, s, p, m) != null));
 
 function figs() {
   const one = m => {
-    const ps = pairs(m, 'Zstandard.jl').filter(p => !p.a.endsWith('x4'));
+    const ps = tracked(pairs(m, 'Zstandard.jl').filter(p => !p.a.endsWith('x4')), m);
     const g = s => gmean(ps.map(p => speed(st.v, s, p, m)));
     return {g0: g(START), g1: g(NOW), n: ps.length, f0: ps.filter(p => speed(st.v, START, p, m) > 1).length, f1: ps.filter(p => speed(st.v, NOW, p, m) > 1).length};
   };
   const a = one('memory'), b = one('stream');
   document.getElementById('title').textContent = `ZstdInflate decodes at ${fmtR(a.g1)} Zstandard.jl's speed in memory and ${fmtR(b.g1)} streaming`;
   document.getElementById('figs').innerHTML = [
-    [`${fmtR(a.g1)} <small>from ${fmtR(a.g0)}</small>`, `Speed against Zstandard.jl in memory, geometric mean of ${a.n} datasets, Julia ${st.v}`],
+    [`${fmtR(a.g1)} <small>from ${fmtR(a.g0)}</small>`, `Speed against Zstandard.jl in memory, geometric mean of the ${a.n} datasets measured at every step, Julia ${st.v}`],
     [`${fmtR(b.g1)} <small>from ${fmtR(b.g0)}</small>`, `The same when streaming through InflateZstdStream`],
     [`${a.f1} of ${a.n} <small>from ${a.f0}</small>`, `Datasets where ZstdInflate beats Zstandard.jl in memory (${b.f1} of ${b.n} streaming)`],
   ].map(([x, y]) => `<div class="fig"><b>${x}</b><span>${esc(y)}</span></div>`).join('');
@@ -203,16 +220,17 @@ function ratioChart() {
   const grid = ticks.map(r => `<i class="g${r === 1 ? ' mid' : ''}" style="left:${xr(r)}%"></i>`).join('');
   let html = '';
   for (const [sec, name] of GROUPS) {
-    const rows = ps.filter(p => p.sec === sec);
+    const rows = ps.filter(p => p.sec === sec && speed(st.v, NOW, p, st.m) != null);
     if (!rows.length) continue;
     html += `<div class="grp">${esc(name)}</div>`;
     for (const p of rows) {
       const r1 = speed(st.v, NOW, p, st.m), r0 = speed(st.v, START, p, st.m);
+      const was = r0 == null ? 'not measured at the start' : `at the start ${fmtR(r0)}`;
       const x1 = xr(r1), c = xr(1), pos = r1 >= 1;
       const bar = pos ? `left:${c}%;width:${x1 - c}%;border-radius:0 4px 4px 0;background:var(--s1)` : `left:${x1}%;width:${c - x1}%;border-radius:4px 0 0 4px;background:var(--neg)`;
       const a1 = mib(p.sec, p.ds, st.m, p.a, t(st.v, NOW, p.sec, p.ds, st.m, p.a)), b1 = mib(p.sec, p.ds, st.m, p.b, t(st.v, NOW, p.sec, p.ds, st.m, p.b));
-      const tip = `<b>${esc(p.label)}</b><br>ZstdInflate ${fmtM(a1)} MiB/s<br>${esc(p.b)} ${fmtM(b1)} MiB/s<br>Now ${fmtR(r1)}, at the start ${fmtR(r0)}`;
-      html += `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(p.label)}: ${fmtR(r1)} now, ${fmtR(r0)} at the start"><span class="lab">${esc(p.label)}</span><div class="trk">${grid}<b class="bar" style="${bar}"></b><i class="was" style="left:${xr(r0)}%"></i></div><span class="val">${fmtR(r1)}</span></div>`;
+      const tip = `<b>${esc(p.label)}</b><br>ZstdInflate ${fmtM(a1)} MiB/s<br>${esc(p.b)} ${fmtM(b1)} MiB/s<br>Now ${fmtR(r1)}, ${was}`;
+      html += `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(p.label)}: ${fmtR(r1)} now, ${was}"><span class="lab">${esc(p.label)}</span><div class="trk">${grid}<b class="bar" style="${bar}"></b>${r0 == null ? '' : `<i class="was" style="left:${xr(r0)}%"></i>`}</div><span class="val">${fmtR(r1)}</span></div>`;
     }
   }
   document.getElementById('ratio').innerHTML = html;
@@ -221,7 +239,7 @@ function ratioChart() {
 // Chart 2: small multiples, one line per group across the stages.
 function series() {
   return GROUPS.map(([sec, name]) => {
-    const ps = pairs(st.m).filter(p => p.sec === sec && !p.a.endsWith('x4'));
+    const ps = tracked(pairs(st.m).filter(p => p.sec === sec && !p.a.endsWith('x4')), st.m);
     return {sec, name, n: ps.length, ys: STAGES.map(([s]) => gmean(ps.map(p => speed(st.v, s, p, st.m))))};
   });
 }
@@ -258,7 +276,7 @@ function absChart() {
   const impls = [['ZstdInflate', '--s1'], ['Zstandard.jl', '--s2'], ['libzstd', '--s3']];
   const rows = [];
   for (const [sec, name] of GROUPS) {
-    const ds = [...new Set(D.keys.filter(k => k[0] === sec && k[2] === 'memory' && k[3] === 'libzstd').map(k => k[1]))];
+    const ds = [...new Set(D.keys.filter(k => k[0] === sec && k[2] === 'memory' && k[3] === 'libzstd' && t(st.v, NOW, ...k.slice(0, 4)) != null).map(k => k[1]))];
     ds.forEach((d, j) => rows.push({sec, name: j ? null : name, ds: d, v: impls.map(([im]) => mib(sec, d, 'memory', im, t(st.v, NOW, sec, d, 'memory', im)))}));
   }
   const lo = 2, hi = Math.log10(30000);
@@ -273,13 +291,44 @@ function absChart() {
   }).join('');
 }
 
+// Chart 4: dot plot of bytes allocated per call over output size, log2 scale,
+// ZstdInflate against the comparator, from the latest step.
+function allocChart() {
+  const c = cmp(), m = st.m;
+  const ps = pairs(m).filter(p => al(st.v, NOW, p.sec, p.ds, m, p.a) != null && al(st.v, NOW, p.sec, p.ds, m, p.b) != null);
+  const sec = document.getElementById('sec-alloc');
+  sec.hidden = !ps.length;
+  if (!ps.length) return;
+  const lo = -1, hi = 9;  // 1/2x to 512x
+  const xa = r => 3 + (Math.max(lo, Math.min(hi, Math.log2(r))) - lo) / (hi - lo) * 94;
+  const ticks = [1, 2, 4, 16, 64, 256];
+  document.getElementById('s-alloc').textContent = `Bytes each library allocates per call ${m === 'memory' ? 'decoding in memory' : 'reading a stream to the end'}, as a multiple of the output's size, on a log scale. 1× is the output itself; anything more is working buffers, copies or unused capacity. From the latest step (${STAGES[STAGES.length - 1][1]}).`;
+  document.getElementById('k-alloc').innerHTML = `<span><i style="background:var(--s1)"></i>ZstdInflate</span><span><i style="background:var(--s2)"></i>${esc(c)}</span>`;
+  document.querySelector('#ax-alloc div').innerHTML = ticks.map(r => `<span style="left:${xa(r)}%">${r}×</span>`).join('');
+  const grid = ticks.map(r => `<i class="g${r === 1 ? ' mid' : ''}" style="left:${xa(r)}%"></i>`).join('');
+  let html = '';
+  for (const [g, name] of GROUPS) {
+    const rows = ps.filter(p => p.sec === g);
+    if (!rows.length) continue;
+    html += `<div class="grp">${esc(name)}</div>`;
+    for (const p of rows) {
+      const n = outB(p.sec, p.ds, m, p.a);
+      const v = [p.a, p.b].map(im => al(st.v, NOW, p.sec, p.ds, m, im));
+      const tip = `<b>${esc(p.label)}</b><br>Output ${fmtB(n)}` + [p.a, p.b].map((im, i) => `<br>${esc(im)} ${fmtB(v[i])}, ${fmtR(v[i] / n)} the output`).join('');
+      const dots = v.map((b, i) => `<i class="dot" style="left:${xa(b / n)}%;top:${2 + 13 * i}px;background:var(--s${i + 1})"></i>`).join('');
+      html += `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(p.label)}: ZstdInflate ${fmtR(v[0] / n)}, ${esc(p.b)} ${fmtR(v[1] / n)} the output size"><span class="lab">${esc(p.label)}</span><div class="trk">${grid}${dots}</div></div>`;
+    }
+  }
+  document.getElementById('alloc').innerHTML = html;
+}
+
 function table() {
   const rows = D.keys.filter(k => k[2] === st.m && t(st.v, NOW, ...k.slice(0, 4)) != null);
-  document.getElementById('tbl').innerHTML = `<thead><tr><th>Group</th><th>Dataset</th><th>Library</th><th class="n">Start, MiB/s</th><th class="n">Now, MiB/s</th><th class="n">Time change</th></tr></thead><tbody>` +
+  document.getElementById('tbl').innerHTML = `<thead><tr><th>Group</th><th>Dataset</th><th>Library</th><th class="n">Start, MiB/s</th><th class="n">Now, MiB/s</th><th class="n">Time change</th><th class="n">Allocated ÷ output</th></tr></thead><tbody>` +
     rows.map(k => {
       const t0 = t(st.v, START, ...k.slice(0, 4)), t1 = t(st.v, NOW, ...k.slice(0, 4));
-      const ch = t0 ? ((t1 / t0 - 1) * 100) : null;
-      return `<tr><td>${esc(GROUPS.find(g => g[0] === k[0])[1])}</td><td>${esc(k[1])}</td><td>${esc(k[3])}</td><td class="n">${t0 ? fmtM(k[4] / 2 ** 20 / (t0 / 1e9)) : ''}</td><td class="n">${fmtM(k[4] / 2 ** 20 / (t1 / 1e9))}</td><td class="n">${ch == null ? '' : (ch > 0 ? '+' : '') + ch.toFixed(1) + '%'}</td></tr>`;
+      const ch = t0 ? ((t1 / t0 - 1) * 100) : null, a1 = al(st.v, NOW, ...k.slice(0, 4));
+      return `<tr><td>${esc(GROUPS.find(g => g[0] === k[0])[1])}</td><td>${esc(k[1])}</td><td>${esc(k[3])}</td><td class="n">${t0 ? fmtM(k[4] / 2 ** 20 / (t0 / 1e9)) : ''}</td><td class="n">${fmtM(k[4] / 2 ** 20 / (t1 / 1e9))}</td><td class="n">${ch == null ? '' : (ch > 0 ? '+' : '') + ch.toFixed(1) + '%'}</td><td class="n">${a1 == null ? '' : fmtR(a1 / k[4])}</td></tr>`;
     }).join('') + '</tbody>';
 }
 
@@ -302,7 +351,7 @@ function render() {
   document.getElementById('s-ratio').textContent = `ZstdInflate's throughput as a multiple of ${c}'s. Right of the centre line, ZstdInflate is faster. The bar is now; the ring is where this work started.` + (c === 'Zstandard.jl' && st.m === 'memory' ? '' : ' The 4-thread rows appear only against Zstandard.jl in memory, the one other library run with threads.');
   document.getElementById('k-fast').textContent = `Faster than ${c}`;
   document.getElementById('s-steps').textContent = `Geometric mean of ZstdInflate's speed against ${c} over each group of datasets, after each change. The dashed line is parity.`;
-  figs(); ratioChart(); multi(); absChart(); table(); foot();
+  figs(); ratioChart(); multi(); absChart(); allocChart(); table(); foot();
   try { localStorage.setItem('zi-bench', JSON.stringify(st)); } catch (e) {}
 }
 document.getElementById('ver').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { st.v = b.dataset.v; render(); } });
