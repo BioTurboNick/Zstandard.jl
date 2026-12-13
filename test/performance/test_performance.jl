@@ -256,9 +256,13 @@ function bench_memory(f, c, seconds)
     return s.time, s.bytes
 end
 
+# The stream is made inside the timed call, so that Chairmarks can time many
+# calls per sample: one call per sample, with the stream made in setup, times
+# a 1 KB input to the clock's resolution, 100 ns on Windows. Making the
+# IOBuffer is a few tens of ns, the same for every implementation.
 function bench_stream(mk, c, seconds)
     GC.gc()
-    s = median(@be IOBuffer(c) read_stream(mk, _) evals = 1 seconds = seconds)
+    s = median(@be read_stream(mk, IOBuffer(c)) seconds = seconds)
     return s.time, s.bytes
 end
 
