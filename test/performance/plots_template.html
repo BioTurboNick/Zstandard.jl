@@ -145,7 +145,8 @@ footer p{max-width:80ch;margin:0 0 8px}
 <footer><div class="wrap" id="foot">
   <p>Throughput is MiB of decompressed output per second, the median of the samples one run takes in 1 second. Each step is a single run per Julia version, not replicates. Run to run, the libraries that did not change move by up to ±10%, and by up to ±25% on 1 KB inputs: smaller differences are noise.</p>
   <p>Averages are geometric means over the datasets measured at every step, so a large change on a few small inputs moves them noticeably; the per-dataset chart shows what they average over. A dataset added to the suite later appears in the per-dataset chart without a ring.</p>
-  <p>Allocation is the bytes a call allocates in the median sample, as Chairmarks reports them, over the size of the decompressed output. libzstd is called with an output buffer already sized, so its figure is that buffer alone.</p>
+  <p>libzstd never allocates its output: the caller sizes the buffer. The benchmark calls it as a caller holding only the compressed bytes must, sizing the buffer with ZSTD_decompressBound (exact when every frame records its size, every block at its maximum otherwise) and shrinking it to the decoded length without a copy. Runs saved before this method was adopted handed libzstd the true size instead. libzstd's code is the same at every step, so every step is compared with the latest run's libzstd, and the table's start column for libzstd may come from the old method.</p>
+  <p>Allocation is the bytes a call allocates in the median sample, as Chairmarks reports them, over the size of the decompressed output.</p>
   <p>Commit hashes are the ones each step was measured at; the branches have since been rebased, so the same changes now carry other hashes.</p>
 </div></footer>
 
@@ -189,7 +190,10 @@ function pairs(m, c = cmp()) {
   }
   return out;
 }
-const speed = (v, s, p, m) => { const a = t(v, s, p.sec, p.ds, m, p.a), b = t(v, s, p.sec, p.ds, m, p.b); return a && b ? b / a : null; };
+// libzstd's code is the same at every step, and earlier runs handed it the
+// output size, which a real caller does not have; so every step is compared
+// with the latest run's libzstd, which sizes its output as such a caller must.
+const speed = (v, s, p, m) => { const a = t(v, s, p.sec, p.ds, m, p.a), b = t(v, p.b === 'libzstd' ? NOW : s, p.sec, p.ds, m, p.b); return a && b ? b / a : null; };
 // Averages across steps use only the datasets every step measured, so that
 // adding or renaming a dataset does not move them.
 const tracked = (ps, m) => ps.filter(p => STAGES.every(([s]) => speed(st.v, s, p, m) != null));
