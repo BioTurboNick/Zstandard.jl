@@ -17,6 +17,9 @@
 # Every implementation's output is checked against the original data before it
 # is timed; a mismatch or error is reported and that cell is left out.
 # Times are medians. Throughput is in MB/s (2^20 bytes) of decompressed output.
+# Bytes allocated per call are reported too, as a multiple of the output size:
+# a ratio well above 1 means an implementation copies or overallocates its
+# output, a cost that times alone do not explain.
 #
 # The text and binary corpora come from the newest released Julia installed on
 # this machine, not the Julia running the benchmark, so runs under different
@@ -133,10 +136,12 @@ function all_datasets()
     # Frame format: the same data with and without a recorded content size,
     # and with a content checksum.
     huff10 = () -> cached(() -> huffman_compressible(10_000_000), "huffman 10MB")
-    for (base, raw) in (("text 4MB L3", text4), ("huffman 10MB L3", huff10))
-        push!(ds, Dataset(:frames, "$base / no size",    () -> (x = raw(); (x, encode_stream(x)))))
-        push!(ds, Dataset(:frames, "$base / size",       () -> (x = raw(); (x, encode_oneshot(x)))))
-        push!(ds, Dataset(:frames, "$base / size+check", () -> (x = raw(); (x, encode_oneshot(x; checksum = true)))))
+    # Text at level 1 because its streamed blocks are well short of 128 KiB,
+    # which a decoder sizing its output from block headers overestimates.
+    for (base, raw, lvl) in (("text 4MB L1", text4, 1), ("huffman 10MB L3", huff10, 3))
+        push!(ds, Dataset(:frames, "$base / no size",    () -> (x = raw(); (x, encode_stream(x; level = lvl)))))
+        push!(ds, Dataset(:frames, "$base / size",       () -> (x = raw(); (x, encode_oneshot(x; level = lvl)))))
+        push!(ds, Dataset(:frames, "$base / size+check", () -> (x = raw(); (x, encode_oneshot(x; level = lvl, checksum = true)))))
     end
 
     # Several concatenated frames.
@@ -210,6 +215,7 @@ struct Row
     bytes_out::Int
     time::Float64    # seconds (median); NaN unless status == "ok"
     status::String   # ok, mismatch, error
+    alloc::Float64   # bytes allocated per call (median sample); NaN unless ok
 end
 
 function check_output(f, expected)
@@ -221,14 +227,17 @@ function check_output(f, expected)
     end
 end
 
+# Each returns the median sample's (time in seconds, bytes allocated per call).
 function bench_memory(f, c, seconds)
     GC.gc()
-    return median(@be f(c) seconds = seconds).time
+    s = median(@be f(c) seconds = seconds)
+    return s.time, s.bytes
 end
 
 function bench_stream(mk, c, seconds)
     GC.gc()
-    return median(@be IOBuffer(c) read_stream(mk, _) evals = 1 seconds = seconds).time
+    s = median(@be IOBuffer(c) read_stream(mk, _) evals = 1 seconds = seconds)
+    return s.time, s.bytes
 end
 
 function run_dataset!(rows, ds::Dataset, opts::Options)
@@ -240,10 +249,10 @@ function run_dataset!(rows, ds::Dataset, opts::Options)
                 check_output(() -> f(c), x) :
                 check_output(() -> read_stream(f, IOBuffer(c)), x)
             status == "ok" || @warn "$name: $status on $(ds.name) ($mode); not timed"
-            t = status != "ok" ? NaN :
+            t, alloc = status != "ok" ? (NaN, NaN) :
                 mode == :memory ? bench_memory(f, c, opts.seconds) :
                                   bench_stream(f, c, opts.seconds)
-            push!(rows, Row(ds.section, ds.name, mode, name, length(c), length(x), t, status))
+            push!(rows, Row(ds.section, ds.name, mode, name, length(c), length(x), t, status, alloc))
         end
     end
 end
@@ -262,8 +271,9 @@ const MODE_TITLES = Dict(:memory => "in memory", :stream => "streaming")
 
 mbps(r::Row) = r.bytes_out / 2^20 / r.time
 
-function cell(r::Row, base::Union{Row, Nothing})
+function cell(r::Row, base::Union{Row, Nothing}, what::Symbol)
     r.status == "ok" || return r.status
+    what == :alloc && return @sprintf("%.2f", r.alloc / r.bytes_out)
     s = @sprintf("%.0f", mbps(r))
     if base !== nothing && r.impl != BASELINE && base.status == "ok"
         s *= @sprintf(" (%.2fx)", r.time / base.time)
@@ -271,21 +281,25 @@ function cell(r::Row, base::Union{Row, Nothing})
     return s
 end
 
-function print_group(io, rows, section, mode, markdown)
+# what: :speed for throughput, :alloc for bytes allocated per call.
+function print_group(io, rows, section, mode, markdown, what = :speed)
     group = filter(r -> r.section == section && r.mode == mode, rows)
     isempty(group) && return
     impls = unique(r.impl for r in group)
     datasets = unique(r.dataset for r in group)
     lookup = Dict((r.dataset, r.impl) => r for r in group)
 
-    println(io, "\n### ", SECTION_TITLES[section], ", ", MODE_TITLES[mode], "\n")
-    println(io, "MB/s of output (time relative to $BASELINE; lower is faster); c.ratio = compression ratio\n")
+    println(io, "\n### ", SECTION_TITLES[section], ", ", MODE_TITLES[mode],
+            what == :alloc ? ": allocation" : "", "\n")
+    println(io, what == :alloc ?
+        "Bytes allocated per call, as a multiple of the output size; c.ratio = compression ratio\n" :
+        "MB/s of output (time relative to $BASELINE; lower is faster); c.ratio = compression ratio\n")
     header = ["dataset", "c.ratio", impls...]
     body = map(datasets) do d
         any_r = first(r for r in group if r.dataset == d)
         base = get(lookup, (d, BASELINE), nothing)
         [d, @sprintf("%.2f", any_r.bytes_out / any_r.bytes_in),
-         (haskey(lookup, (d, i)) ? cell(lookup[(d, i)], base) : "" for i in impls)...]
+         (haskey(lookup, (d, i)) ? cell(lookup[(d, i)], base, what) : "" for i in impls)...]
     end
     if markdown
         println(io, "| ", join(header, " | "), " |")
@@ -325,10 +339,10 @@ function write_csv(path, rows, opts)
             println(io, "# ", l)
         end
         println(io, "# seconds=", opts.seconds)
-        println(io, "section,dataset,mode,impl,bytes_in,bytes_out,time_ns,status")
+        println(io, "section,dataset,mode,impl,bytes_in,bytes_out,time_ns,status,bytes_alloc")
         for r in rows
-            @printf(io, "%s,%s,%s,%s,%d,%d,%.0f,%s\n", r.section, r.dataset, r.mode, r.impl,
-                    r.bytes_in, r.bytes_out, r.time * 1e9, r.status)
+            @printf(io, "%s,%s,%s,%s,%d,%d,%.0f,%s,%.0f\n", r.section, r.dataset, r.mode, r.impl,
+                    r.bytes_in, r.bytes_out, r.time * 1e9, r.status, r.alloc)
         end
     end
 end
@@ -372,6 +386,9 @@ function main(args)
             " the known size (its best case); CodecZstd is how Julia code normally calls it.")
     for section in ALL_SECTIONS, mode in ALL_MODES
         print_group(stdout, rows, section, mode, opts.markdown)
+    end
+    for section in ALL_SECTIONS
+        print_group(stdout, rows, section, :memory, opts.markdown, :alloc)
     end
 
     if opts.csv !== nothing
