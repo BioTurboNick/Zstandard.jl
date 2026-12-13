@@ -7,23 +7,27 @@
 # and after and the change in time (negative is faster). With impl names given
 # (e.g. ZstdInflate), only those implementations are shown. The other
 # implementations do not change between runs of the same machine, so their
-# rows show how much of a change is noise.
+# rows show how much of a change is noise. Where both runs recorded the middle
+# half of their samples (the 25th to 75th percentile), a change whose two
+# ranges overlap is marked `~`: it is within the runs' noise.
 
 using Printf
 
 function load(path)
     meta = String[]
-    rows = Dict{NTuple{4, String}, Tuple{Float64, Int, String}}()
+    rows = Dict{NTuple{4, String}, Tuple{Float64, Int, String, Float64, Float64}}()
     order = NTuple{4, String}[]
     for line in eachline(path)
         if startswith(line, "#")
             push!(meta, strip(line[2:end]))
         elseif !startswith(line, "section,") && !isempty(line)
             f = split(line, ',')
-            # Runs saved before bytes_alloc was added have 8 fields.
-            length(f) in (8, 9) || error("$path: malformed line: $line")
+            # Runs saved before bytes_alloc was added have 8 fields, and
+            # before the percentiles were, 9.
+            length(f) in (8, 9, 11) || error("$path: malformed line: $line")
             key = (f[1], f[2], f[3], f[4])
-            rows[key] = (parse(Float64, f[7]), parse(Int, f[6]), f[8])
+            lo, hi = length(f) == 11 ? (parse(Float64, f[10]), parse(Float64, f[11])) : (NaN, NaN)
+            rows[key] = (parse(Float64, f[7]), parse(Int, f[6]), f[8], lo, hi)
             push!(order, key)
         end
     end
@@ -63,12 +67,13 @@ function main(args)
                     "MB/s", "MB/s", "time")
             @printf("  %-*s  %-17s %9s %9s %8s\n", w, "", "", "before", "after", "change")
         end
-        (ta, n, sa) = a[key]
-        (tb, _, sb) = b[key]
+        (ta, n, sa, loa, hia) = a[key]
+        (tb, _, sb, lob, hib) = b[key]
         if sa == "ok" && sb == "ok"
             mb = n / 2^20
-            @printf("  %-*s  %-17s %9.0f %9.0f %+7.1f%%\n", w, key[2], key[4],
-                    mb / (ta / 1e9), mb / (tb / 1e9), 100 * (tb / ta - 1))
+            noise = loa ≤ hib && lob ≤ hia ? " ~" : ""   # false when either is NaN
+            @printf("  %-*s  %-17s %9.0f %9.0f %+7.1f%%%s\n", w, key[2], key[4],
+                    mb / (ta / 1e9), mb / (tb / 1e9), 100 * (tb / ta - 1), noise)
         else
             @printf("  %-*s  %-17s %9s %9s\n", w, key[2], key[4], sa, sb)
         end

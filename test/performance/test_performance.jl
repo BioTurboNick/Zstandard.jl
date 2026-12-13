@@ -17,6 +17,8 @@
 # Every implementation's output is checked against the original data before it
 # is timed; a mismatch or error is reported and that cell is left out.
 # Times are medians. Throughput is in MB/s (2^20 bytes) of decompressed output.
+# The CSV also records the 25th and 75th percentiles of each benchmark's sample
+# times, the middle half of them, as a measure of its noise.
 # Bytes allocated per call are reported too, as a multiple of the output size:
 # a ratio well above 1 means an implementation copies or overallocates its
 # output, a cost that times alone do not explain.
@@ -40,7 +42,7 @@ import Zstandard
 using CodecZstd
 using CodecZstd: ZstdDecompressor, ZstdDecompressorStream, ZstdCompressorStream, LibZstd
 using Chairmarks
-using Statistics: median
+using Statistics: median, quantile
 using Printf
 
 # ----------------------------------------------------------------
@@ -238,6 +240,8 @@ struct Row
     time::Float64    # seconds (median); NaN unless status == "ok"
     status::String   # ok, mismatch, error
     alloc::Float64   # bytes allocated per call (median sample); NaN unless ok
+    lo::Float64      # seconds, the 25th and 75th percentiles of the samples:
+    hi::Float64      # the middle half of them; NaN unless ok
 end
 
 function check_output(f, expected)
@@ -249,11 +253,20 @@ function check_output(f, expected)
     end
 end
 
-# Each returns the median sample's (time in seconds, bytes allocated per call).
+# Each returns the median sample's time in seconds and bytes allocated per call,
+# and the 25th and 75th percentiles of the sample times. The samples' spread is
+# the run's noise: for inputs that allocate their output afresh on every call,
+# some calls fault in new pages and take several times as long, and how many
+# of those fall below the median varies from run to run.
+function summarize(b)
+    s = median(b)
+    ts = [x.time for x in b.samples]
+    return s.time, s.bytes, quantile(ts, 0.25), quantile(ts, 0.75)
+end
+
 function bench_memory(f, c, seconds)
     GC.gc()
-    s = median(@be f(c) seconds = seconds)
-    return s.time, s.bytes
+    return summarize(@be f(c) seconds = seconds)
 end
 
 # The stream is made inside the timed call, so that Chairmarks can time many
@@ -262,8 +275,7 @@ end
 # IOBuffer is a few tens of ns, the same for every implementation.
 function bench_stream(mk, c, seconds)
     GC.gc()
-    s = median(@be read_stream(mk, IOBuffer(c)) seconds = seconds)
-    return s.time, s.bytes
+    return summarize(@be read_stream(mk, IOBuffer(c)) seconds = seconds)
 end
 
 function run_dataset!(rows, ds::Dataset, opts::Options)
@@ -275,10 +287,11 @@ function run_dataset!(rows, ds::Dataset, opts::Options)
                 check_output(() -> f(c), x) :
                 check_output(() -> read_stream(f, IOBuffer(c)), x)
             status == "ok" || @warn "$name: $status on $(ds.name) ($mode); not timed"
-            t, alloc = status != "ok" ? (NaN, NaN) :
+            t, alloc, lo, hi = status != "ok" ? (NaN, NaN, NaN, NaN) :
                 mode == :memory ? bench_memory(f, c, opts.seconds) :
                                   bench_stream(f, c, opts.seconds)
-            push!(rows, Row(ds.section, ds.name, mode, name, length(c), length(x), t, status, alloc))
+            push!(rows, Row(ds.section, ds.name, mode, name, length(c), length(x), t, status, alloc,
+                                lo, hi))
         end
     end
 end
@@ -365,10 +378,12 @@ function write_csv(path, rows, opts)
             println(io, "# ", l)
         end
         println(io, "# seconds=", opts.seconds)
-        println(io, "section,dataset,mode,impl,bytes_in,bytes_out,time_ns,status,bytes_alloc")
+        println(io, "section,dataset,mode,impl,bytes_in,bytes_out,time_ns,status,bytes_alloc,",
+                "time_p25_ns,time_p75_ns")
         for r in rows
-            @printf(io, "%s,%s,%s,%s,%d,%d,%.0f,%s,%.0f\n", r.section, r.dataset, r.mode, r.impl,
-                    r.bytes_in, r.bytes_out, r.time * 1e9, r.status, r.alloc)
+            @printf(io, "%s,%s,%s,%s,%d,%d,%.0f,%s,%.0f,%.0f,%.0f\n", r.section, r.dataset, r.mode,
+                    r.impl, r.bytes_in, r.bytes_out, r.time * 1e9, r.status, r.alloc,
+                    r.lo * 1e9, r.hi * 1e9)
         end
     end
 end
