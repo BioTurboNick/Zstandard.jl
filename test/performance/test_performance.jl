@@ -12,6 +12,7 @@
 #   --modes=a,b          any of: memory, stream (default: both)
 #   --markdown           print markdown tables instead of plain text
 #   --csv=PATH           also write every measurement to PATH (see compare.jl)
+#   --rounds=R           rounds for a benchmark faster than 100 µs (default 4)
 #   filter...            run only datasets whose name contains one of these strings
 #
 # Every implementation's output is checked against the original data before it
@@ -19,10 +20,15 @@
 # Times are medians. Throughput is in MB/s (2^20 bytes) of decompressed output.
 # The CSV also records the 25th and 75th percentiles of each benchmark's sample
 # times, the middle half of them, as a measure of its noise.
+#
+# A benchmark faster than 100 µs is measured in more rounds, spread over the
+# run, and its samples are pooled: the first measurement in a process runs
+# slow for some libraries, by up to 25% on 1 KB inputs. Each extra round takes
+# half the time budget.
+#
 # Bytes allocated per call are reported too, as a multiple of the output size:
 # a ratio well above 1 means an implementation copies or overallocates its
 # output, a cost that times alone do not explain.
-#
 # The text and binary corpora come from the newest released Julia installed on
 # this machine, not the Julia running the benchmark, so runs under different
 # Julia versions decode the same data (see corpus_install in common.jl).
@@ -59,7 +65,11 @@ Base.@kwdef mutable struct Options
     filters  :: Vector{String} = String[]
     markdown :: Bool           = false
     csv      :: Union{Nothing, String} = nothing
+    rounds   :: Int            = 4
 end
+
+# Benchmarks with a median below this get extra rounds.
+const POOL_BELOW = 100e-6
 
 function _symbols(arg, allowed, what)
     syms = Symbol.(split(arg, ','))
@@ -84,6 +94,8 @@ function parse_options(args)
             o.markdown = true
         elseif startswith(a, "--csv=")
             o.csv = a[7:end]
+        elseif startswith(a, "--rounds=")
+            o.rounds = parse(Int, a[10:end])
         elseif startswith(a, "--")
             error("unknown option $a")
         else
@@ -239,9 +251,10 @@ struct Row
     bytes_out::Int
     time::Float64    # seconds (median); NaN unless status == "ok"
     status::String   # ok, mismatch, error
-    alloc::Float64   # bytes allocated per call (median sample); NaN unless ok
+    alloc::Float64   # bytes allocated per call (median round); NaN unless ok
     lo::Float64      # seconds, the 25th and 75th percentiles of the samples:
     hi::Float64      # the middle half of them; NaN unless ok
+    # time, lo and hi are over every sample of every round.
 end
 
 function check_output(f, expected)
@@ -253,47 +266,76 @@ function check_output(f, expected)
     end
 end
 
-# Each returns the median sample's time in seconds and bytes allocated per call,
-# and the 25th and 75th percentiles of the sample times. The samples' spread is
-# the run's noise: for inputs that allocate their output afresh on every call,
-# some calls fault in new pages and take several times as long, and how many
-# of those fall below the median varies from run to run.
-function summarize(b)
-    s = median(b)
-    ts = [x.time for x in b.samples]
-    return s.time, s.bytes, quantile(ts, 0.25), quantile(ts, 0.75)
+# A benchmark's samples: per-call times in seconds, pooled over every round
+# that measured it, and each round's median bytes per call. Their
+# spread is the noise: for inputs that allocate their output afresh on every
+# call, some calls fault in new pages and take several times as long, and how
+# many of those fall below the median varies from run to run.
+struct Samples
+    times::Vector{Float64}
+    allocs::Vector{Float64}
 end
-
-function bench_memory(f, c, seconds)
-    GC.gc()
-    return summarize(@be f(c) seconds = seconds)
-end
+Samples() = Samples(Float64[], Float64[])
 
 # The stream is made inside the timed call, so that Chairmarks can time many
 # calls per sample: one call per sample, with the stream made in setup, times
 # a 1 KB input to the clock's resolution, 100 ns on Windows. Making the
 # IOBuffer is a few tens of ns, the same for every implementation.
-function bench_stream(mk, c, seconds)
+function measure!(s::Samples, f, c, mode, seconds)
     GC.gc()
-    return summarize(@be read_stream(mk, IOBuffer(c)) seconds = seconds)
+    b = mode == :memory ? (@be f(c) seconds = seconds) :
+                          (@be read_stream(f, IOBuffer(c)) seconds = seconds)
+    append!(s.times, (x.time for x in b.samples))
+    push!(s.allocs, median(b).bytes)
+    return s
 end
 
-function run_dataset!(rows, ds::Dataset, opts::Options)
+impl_table(ds::Dataset, mode) = mode == :memory ? memory_impls(ds.section) : STREAM_IMPLS
+impl_fn(ds::Dataset, mode, impl) = Dict(impl_table(ds, mode))[impl]
+decode(f, c, mode) = mode == :memory ? f(c) : read_stream(f, IOBuffer(c))
+
+struct Entry
+    ds::Dataset
+    mode::Symbol
+    impl::String
+    bytes_in::Int
+    bytes_out::Int
+    status::String
+    samples::Samples
+end
+
+function run_dataset!(entries, ds::Dataset, opts::Options)
     x, c = ds.make()
-    for mode in opts.modes
-        impls = mode == :memory ? memory_impls(ds.section) : STREAM_IMPLS
-        for (name, f) in impls
-            status = mode == :memory ?
-                check_output(() -> f(c), x) :
-                check_output(() -> read_stream(f, IOBuffer(c)), x)
-            status == "ok" || @warn "$name: $status on $(ds.name) ($mode); not timed"
-            t, alloc, lo, hi = status != "ok" ? (NaN, NaN, NaN, NaN) :
-                mode == :memory ? bench_memory(f, c, opts.seconds) :
-                                  bench_stream(f, c, opts.seconds)
-            push!(rows, Row(ds.section, ds.name, mode, name, length(c), length(x), t, status, alloc,
-                                lo, hi))
+    for mode in opts.modes, (name, f) in impl_table(ds, mode)
+        status = check_output(() -> decode(f, c, mode), x)
+        status == "ok" || @warn "$name: $status on $(ds.name) ($mode); not timed"
+        s = Samples()
+        status == "ok" && measure!(s, f, c, mode, opts.seconds)
+        push!(entries, Entry(ds, mode, name, length(c), length(x), status, s))
+    end
+end
+
+is_fast(e::Entry) = e.status == "ok" && median(e.samples.times) < POOL_BELOW
+
+# Rounds 2:R of the fast benchmarks, each round going once through all of them,
+# so that the rounds of one benchmark fall at different points of the run.
+function more_rounds!(fast::Vector{Entry}, opts::Options, progress)
+    data = Dict{String, Vector{UInt8}}()
+    for r in 2:opts.rounds
+        progress && print(stderr, "\r\e[K  round $r of $(opts.rounds) ...")
+        for e in fast
+            c = get!(() -> e.ds.make()[2], data, e.ds.name)
+            measure!(e.samples, impl_fn(e.ds, e.mode, e.impl), c, e.mode, opts.seconds / 2)
         end
     end
+end
+
+function Row(e::Entry)
+    ok = e.status == "ok"
+    t = e.samples.times
+    return Row(e.ds.section, e.ds.name, e.mode, e.impl, e.bytes_in, e.bytes_out,
+               ok ? median(t) : NaN, e.status, ok ? median(e.samples.allocs) : NaN,
+               ok ? quantile(t, 0.25) : NaN, ok ? quantile(t, 0.75) : NaN)
 end
 
 # ----------------------------------------------------------------
@@ -378,6 +420,8 @@ function write_csv(path, rows, opts)
             println(io, "# ", l)
         end
         println(io, "# seconds=", opts.seconds)
+        println(io, "# rounds=", opts.rounds)
+        println(io, "# pooled_below_ns=", round(Int, POOL_BELOW * 1e9))
         println(io, "section,dataset,mode,impl,bytes_in,bytes_out,time_ns,status,bytes_alloc,",
                 "time_p25_ns,time_p75_ns")
         for r in rows
@@ -406,15 +450,20 @@ function main(args)
 
     println("ZstdInflate.jl decompression benchmarks")
     foreach(l -> println("  ", l), environment_lines())
-    println("  seconds per benchmark=", opts.seconds)
+    println("  seconds per benchmark=", opts.seconds, "; one under ",
+            round(Int, POOL_BELOW * 1e6), " µs also gets ", opts.rounds - 1,
+            " more rounds at half that each")
 
-    rows = Row[]
+    entries = Entry[]
     progress = stderr isa Base.TTY
     for ds in datasets
         progress && print(stderr, "\r\e[K  ", ds.name, " ...")
-        run_dataset!(rows, ds, opts)
+        run_dataset!(entries, ds, opts)
     end
+    fast = filter(is_fast, entries)
+    isempty(fast) || more_rounds!(fast, opts, progress)
     progress && print(stderr, "\r\e[K")
+    rows = Row.(entries)
 
     if :synthetic in opts.sections
         println("\nSynthetic kinds:")
