@@ -157,23 +157,45 @@ end
 # Implementations
 # ----------------------------------------------------------------
 
-# libzstd called directly, with a reused context and an output buffer of the
-# known size: its best case, and an upper bound on what CodecZstd can reach.
+# libzstd called directly, as a caller that is handed compressed bytes and
+# nothing else has to: libzstd never allocates output, so the caller sizes the
+# buffer. ZSTD_decompressBound walks the frame and block headers once and gives
+# the exact size when every frame records it, or else an upper bound (each
+# block at its maximum size). A large input decodes straight into a buffer of
+# that size, shrunk to the decoded length with resize!, which does not copy;
+# the spare capacity stays. A small input decodes into a reused scratch buffer
+# and copies the result out: a block's bound is 128 KiB however little it
+# holds, and allocating that per call costs far more than the copy. Inputs of
+# at most _LIBZSTD_SCRATCH_MAX compressed bytes take the scratch path; timing
+# both paths at 1 KB, 100 KB, 256 KB, 1 MB and 4 MB put the crossover there.
+# With a reused context, this is the fastest libzstd decode a caller without
+# outside knowledge of the size can write, and an upper bound on what
+# CodecZstd can reach. (ZSTD_decompressBound is in libzstd's experimental API,
+# which the shared library exports but CodecZstd does not wrap.)
 const _DCTX = Ref{Ptr{LibZstd.ZSTD_DCtx}}(C_NULL)
-function libzstd_decompress(src::Vector{UInt8}, n::Int)
+const _LIBZSTD_SCRATCH = UInt8[]
+const _LIBZSTD_SCRATCH_MAX = 4 << 10
+function libzstd_decompress(src::Vector{UInt8})
     _DCTX[] == C_NULL && (_DCTX[] = LibZstd.ZSTD_createDCtx())
-    dst = Vector{UInt8}(undef, n)
-    r = _check(LibZstd.ZSTD_decompressDCtx(_DCTX[], dst, n, src, length(src)))
-    r == n || error("libzstd: decoded $r bytes, expected $n")
-    return dst
+    bound = ccall((:ZSTD_decompressBound, LibZstd.libzstd), Culonglong, (Ptr{UInt8}, Csize_t), src, length(src))
+    bound == LibZstd.ZSTD_CONTENTSIZE_ERROR && error("libzstd: invalid frame headers")
+    if length(src) ≤ _LIBZSTD_SCRATCH_MAX
+        buf = _LIBZSTD_SCRATCH
+        length(buf) < bound && resize!(buf, bound)
+        r = _check(LibZstd.ZSTD_decompressDCtx(_DCTX[], buf, bound, src, length(src)))
+        return copyto!(Vector{UInt8}(undef, r), 1, buf, 1, r)
+    end
+    dst = Vector{UInt8}(undef, bound)
+    r = _check(LibZstd.ZSTD_decompressDCtx(_DCTX[], dst, length(dst), src, length(src)))
+    return resize!(dst, r)
 end
 
-function memory_impls(section, n)
+function memory_impls(section)
     impls = Pair{String, Function}[
         "ZstdInflate"  => c -> inflate_zstd(c; nthreads = 1),
         "Zstandard.jl" => c -> Zstandard.decompress(c; nthreads = 1),
         "CodecZstd"    => c -> transcode(ZstdDecompressor, c),
-        "libzstd"      => c -> libzstd_decompress(c, n),
+        "libzstd"      => c -> libzstd_decompress(c),
     ]
     if section == :multiframe
         nt = Threads.nthreads()
@@ -243,7 +265,7 @@ end
 function run_dataset!(rows, ds::Dataset, opts::Options)
     x, c = ds.make()
     for mode in opts.modes
-        impls = mode == :memory ? memory_impls(ds.section, length(x)) : STREAM_IMPLS
+        impls = mode == :memory ? memory_impls(ds.section) : STREAM_IMPLS
         for (name, f) in impls
             status = mode == :memory ?
                 check_output(() -> f(c), x) :
@@ -382,8 +404,10 @@ function main(args)
         end
         println("Sizes: ", join(("$s = $(Base.format_bytes(n))" for (s, n) in SIZES), ", "))
     end
-    println("\nlibzstd is called directly with a reused context and an output buffer of",
-            " the known size (its best case); CodecZstd is how Julia code normally calls it.")
+    println("\nlibzstd is called directly with a reused context, its output sized by",
+            " ZSTD_decompressBound (exact when every frame records its size, an upper",
+            " bound otherwise; inputs up to 4 KiB decode into a reused buffer and copy",
+            " out); CodecZstd is how Julia code normally calls it.")
     for section in ALL_SECTIONS, mode in ALL_MODES
         print_group(stdout, rows, section, mode, opts.markdown)
     end
