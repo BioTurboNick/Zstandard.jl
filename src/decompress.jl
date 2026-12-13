@@ -25,7 +25,9 @@ mutable struct DecompressState
     huf_rank_count::Vector{Int}
     huf_rank_start::Vector{Int}
     huf_weights::Vector{UInt8}
-    huf_nbits_sym1::Vector{UInt8} # build_huffman_table!'s pass-1 stream_nbits snapshot
+    huf_sorted::Vector{UInt8}     # build_huffman_table!'s symbols in table order
+    huf_tables::Vector{Any}       # a Huffman table buffer per table log, built on first use
+    huf_fse::FSEDistTable         # the FSE table that decodes Huffman weights
 
     # Reusable FSE decode tables, one per sequence field. These
     # are the storage that FSE_Compressed-mode blocks are built into; the
@@ -68,7 +70,9 @@ DecompressState(dict::Union{Nothing, ZstdDict} = nothing) =
         zeros(Int, HUFTABLE_LOG_MAX + 1),
         zeros(Int, HUFTABLE_LOG_MAX + 1),
         sizehint!(UInt8[], _HUF_MAX_SYMBOLS),
-        Vector{UInt8}(undef, _HUF_MAX_TABLE),
+        Vector{UInt8}(undef, _HUF_MAX_SYMBOLS),
+        Any[nothing for _ in 1:HUFTABLE_LOG_MAX],
+        _new_fse_table(_FSE_MAX_TABLE),
         _new_fse_table(_FSE_MAX_TABLE),
         _new_fse_table(_FSE_MAX_TABLE),
         _new_fse_table(_FSE_MAX_TABLE),
@@ -645,7 +649,7 @@ function read_literals!(data::Vector{UInt8}, pos::Int, limit::Int, state::Decomp
             # Safe to reuse rb_lit1 here: it's only touched later in this same
             # function, in the num_streams == 1 decode branch, well after the
             # Huffman table (and this reader's brief use inside it) is done.
-            ht, hdr_len = read_huffman_description!((@view data[payload_start:payload_end]); scratch_buffers = (state.huf_weights, state.huf_rank_count, state.huf_rank_start, state.huf_nbits_sym1), rb_scratch = state.rb_lit1, fbr_scratch = state.fbr)
+            ht, hdr_len = read_huffman_description!((@view data[payload_start:payload_end]); scratch_buffers = (state.huf_weights, state.huf_rank_count, state.huf_rank_start, state.huf_sorted), rb_scratch = state.rb_lit1, fbr_scratch = state.fbr, fse_scratch = (state.fse_norm, state.fse_occ, state.huf_fse), table_buffers = state.huf_tables)
             state.huffman = ht
             huf_start = payload_start + hdr_len
         end
