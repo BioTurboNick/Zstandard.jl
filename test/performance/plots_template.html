@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZstdInflate benchmarks</title>
+<meta name="claude:search" content="Benchmark charts for ZstdInflate.jl, a pure-Julia Zstandard decompressor, compared with Zstandard.jl, CodecZstd and libzstd. Shows per-dataset speed against a chosen comparator library, how each optimization changed it, and throughput beside libzstd, with switches for Julia version, in-memory or streaming decoding, and the library compared against. Performance report, benchmark dashboard.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#121614);--ink:light-dark(#191919,#efefef);--ink2:light-dark(#666666,#9c9c9c);
+--grid:light-dark(#e7e7e7,#303030);--axis:light-dark(#c2c2c2,#474747);
+--band:light-dark(#00a86b,#0b3324);--bandink:light-dark(#04140d,#efefef);
+--pink:light-dark(#ffd6e0,#2b1a20);
+--s1:light-dark(#257de0,#338ced);--s2:light-dark(#f47230,#e76624);--s3:light-dark(#00b894,#00a888);
+--neg:light-dark(#ec4647,#eb6263)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Schibsted Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+.scroll{overflow-x:auto}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+header{background:var(--band);color:var(--bandink);padding:40px 0 0}
+h1{font-size:clamp(32px,4.4vw,50px);line-height:1.05;font-weight:800;margin:0 0 14px;max-width:22ch}
+header p{margin:0 0 28px;max-width:68ch;font-size:17px}
+.figs{background:var(--pink);color:var(--ink);display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr))}
+.fig{padding:22px 20px 24px;border-inline-start:2px solid var(--bg)}
+.fig:first-child{border:0}
+.fig b{display:block;font-size:40px;line-height:1.1;font-weight:800}
+.fig b small{font-size:22px;font-weight:600;color:var(--ink2)}
+.fig span{display:block;font-size:14px;color:var(--ink2);max-width:34ch}
+.ctl{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--grid);padding:10px 0}
+.ctl .wrap{display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center}
+.seg{display:inline-flex;border:1px solid var(--axis);border-radius:10px;overflow:hidden}
+.seg button{font:inherit;font-size:15px;min-height:44px;padding:0 16px;border:0;background:none;color:var(--ink);cursor:pointer}
+.seg button:disabled{color:var(--ink2);cursor:not-allowed;text-decoration:line-through}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);font-weight:600}
+.seg button:focus-visible,.r:focus-visible,.pt:focus-visible{outline:3px solid var(--s1);outline-offset:2px}
+.ctl label{font-size:14px;color:var(--ink2)}
+section{padding:40px 0 8px}
+h2{font-size:28px;line-height:1.15;margin:0 0 6px;font-weight:800}
+.sub{color:var(--ink2);margin:0 0 18px;max-width:75ch;font-size:15px}
+.axis{display:grid;grid-template-columns:minmax(120px,15rem) 1fr;font-size:13px;color:var(--ink2);height:22px}
+.axis div{position:relative}
+.axis div span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.grp{font-size:13px;font-weight:600;color:var(--ink2);padding:14px 0 2px;border-bottom:1px solid var(--grid)}
+.r{display:grid;grid-template-columns:minmax(120px,15rem) 1fr;align-items:center;min-height:30px;border-radius:4px}
+.r:hover{background:color-mix(in srgb,var(--grid) 45%,transparent)}
+.lab{font-size:14px;padding-inline-end:10px;overflow-wrap:anywhere;line-height:1.25}
+.trk{position:relative;height:30px}
+.trk .g{position:absolute;top:0;bottom:0;width:1px;background:var(--grid)}
+.trk .mid{background:var(--axis);width:1px}
+.bar{position:absolute;top:8px;height:14px}
+.was{position:absolute;top:10px;width:10px;height:10px;margin-left:-5px;border-radius:50%;border:2px solid var(--ink2);background:var(--bg)}
+.val{font-size:13px;text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums}
+.vcol,.vcol .r,#ratio .r{grid-template-columns:minmax(120px,15rem) 1fr 4.5rem}
+.trk.tall{height:38px}
+.dot{position:absolute;width:13px;height:13px;margin-left:-6.5px;border-radius:50%;border:2px solid var(--bg)}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--ink2);margin:0 0 8px}
+.key i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-inline-end:6px;vertical-align:-1px}
+.key .ring{border:2px solid var(--ink2);background:var(--bg)}
+.key .sq{border-radius:3px;width:18px;height:10px}
+.multi{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:18px 40px}
+.multi h3{font-size:16px;margin:0;font-weight:600}
+.multi p{margin:0;font-size:13px;color:var(--ink2)}
+.multi svg{display:block;width:100%;height:220px;overflow:visible}
+svg text{font:12px "Schibsted Grotesk",system-ui,sans-serif;fill:var(--ink2)}
+svg .end{fill:var(--ink);font-weight:600;font-size:13px}
+.steps{font-size:14px;color:var(--ink2);margin:18px 0 0;padding:0;list-style:none;display:grid;gap:4px}
+.steps b{color:var(--ink);font-weight:600}
+details{margin:36px 0 0;border-top:1px solid var(--grid);padding-top:14px}
+summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:center}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:start;padding:6px 10px;border-bottom:1px solid var(--grid);white-space:nowrap}
+th{color:var(--ink2);font-weight:600}
+td.n,th.n{text-align:end}
+footer{color:var(--ink2);font-size:14px;padding:30px 0 48px}
+footer p{max-width:80ch;margin:0 0 8px}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;line-height:1.45;padding:8px 10px;border-radius:6px;max-width:300px;display:none}
+#tip b{font-weight:600}
+@media(max-width:600px){.axis,.r{grid-template-columns:minmax(96px,8.5rem) 1fr}.vcol,#ratio .r{grid-template-columns:minmax(96px,8.5rem) 1fr 3.8rem}.lab{font-size:13px}table{font-size:13px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1 id="title">ZstdInflate benchmarks</h1>
+    <p>Pure-Julia Zstandard decoding against Zstandard.jl, CodecZstd and libzstd, measured after each step on one machine. The figures follow the Julia version picked below.</p>
+  </div>
+  <div class="figs" id="figs"></div>
+</header>
+
+<div class="ctl"><div class="wrap">
+  <label id="lv">Julia</label>
+  <div class="seg" role="group" aria-labelledby="lv" id="ver">
+  </div>
+  <label id="lm">Decoding</label>
+  <div class="seg" role="group" aria-labelledby="lm" id="mode">
+    <button data-m="memory">In memory</button><button data-m="stream">Streaming</button>
+  </div>
+  <label id="lc">Compare with</label>
+  <div class="seg" role="group" aria-labelledby="lc" id="cmp">
+    <button data-c="Zstandard.jl">Zstandard.jl</button><button data-c="CodecZstd">CodecZstd</button><button data-c="libzstd">libzstd</button>
+  </div>
+</div></div>
+
+<main class="wrap">
+  <section>
+    <h2 id="h-ratio">Speed against Zstandard.jl, dataset by dataset</h2>
+    <p class="sub" id="s-ratio"></p>
+    <div class="key"><span><i class="sq" style="background:var(--s1)"></i><span id="k-fast">Faster</span></span><span><i class="sq" style="background:var(--neg)"></i>Slower</span><span><i class="ring"></i>At the start</span></div>
+    <div class="axis vcol" id="ax-ratio"><i></i><div></div><i></i></div>
+    <div id="ratio"></div>
+  </section>
+
+  <section>
+    <h2>Which change moved each group</h2>
+    <p class="sub" id="s-steps"></p>
+    <div class="multi" id="multi"></div>
+    <ul class="steps" id="steps"></ul>
+  </section>
+
+  <section>
+    <h2>Throughput beside libzstd</h2>
+    <p class="sub">In-memory decoding in MiB/s, on a log scale. libzstd is the C library called directly; it runs in memory only, so this chart ignores the streaming switch. Each library has its own lane in a row, so close values never hide one another.</p>
+    <div class="key"><span><i style="background:var(--s1)"></i>ZstdInflate</span><span><i style="background:var(--s2)"></i>Zstandard.jl</span><span><i style="background:var(--s3)"></i>libzstd</span></div>
+    <div class="axis" id="ax-abs"><i></i><div></div></div>
+    <div id="abs"></div>
+  </section>
+
+  <details>
+    <summary>Every measurement for the selected version and mode</summary>
+    <div class="scroll"><table id="tbl"></table></div>
+  </details>
+</main>
+
+<footer><div class="wrap" id="foot">
+  <p>Throughput is MiB of decompressed output per second, the median of the samples one run takes in 1 second. Each step is a single run per Julia version, not replicates. Run to run, the libraries that did not change move by up to ±10%, and by up to ±25% on 1 KB inputs: smaller differences are noise.</p>
+  <p>Averages are geometric means over datasets, so a large change on a few small inputs moves them noticeably; the per-dataset chart shows what they average over.</p>
+</div></footer>
+
+<div id="tip" role="tooltip"></div>
+
+<script>
+{
+const D = /*DATA*/null;
+const STAGES = D.stages;  // [name, label, description] per step, oldest first
+const GROUPS = [['synthetic', 'Synthetic data'], ['corpus', 'Real files'], ['frames', 'Frame options'], ['multiframe', 'Many frames']];
+const NOW = STAGES[STAGES.length - 1][0], START = STAGES[0][0];
+const VERSIONS = Object.keys(D.times);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const idx = new Map(D.keys.map((k, i) => [k.slice(0, 4).join('|'), i]));
+const t = (v, s, sec, ds, m, impl) => { const i = idx.get([sec, ds, m, impl].join('|')); return i == null ? null : D.times[v][s][i]; };
+const mib = (sec, ds, m, impl, ns) => { const i = idx.get([sec, ds, m, impl].join('|')); return D.keys[i][4] / 2 ** 20 / (ns / 1e9); };
+const fmtR = r => r >= 10 ? r.toFixed(0) + '×' : r.toFixed(2) + '×';
+const fmtM = x => x >= 1000 ? Math.round(x).toLocaleString('en-US') : x >= 100 ? x.toFixed(0) : x.toFixed(1);
+const gmean = a => Math.exp(a.reduce((s, x) => s + Math.log(x), 0) / a.length);
+let st = {v: VERSIONS[0], m: 'memory', c: 'Zstandard.jl'};
+try { Object.assign(st, JSON.parse(localStorage.getItem('zi-bench') || '{}')); } catch (e) {}
+if (!VERSIONS.includes(st.v)) st.v = VERSIONS[0];
+document.getElementById('ver').innerHTML = VERSIONS.map(v => `<button data-v="${esc(v)}">${esc(v)}</button>`).join('');
+
+// libzstd was measured in memory only.
+const cmp = () => st.m === 'stream' && st.c === 'libzstd' ? 'Zstandard.jl' : st.c;
+// Rows comparing ZstdInflate with comparator c; 4-thread rows exist only for Zstandard.jl.
+function pairs(m, c = cmp()) {
+  const out = [], seen = new Set();
+  for (const k of D.keys) {
+    const [sec, ds, mm, impl] = k;
+    if (mm !== m || !impl.startsWith('ZstdInflate')) continue;
+    const other = impl.endsWith('x4') ? (c === 'Zstandard.jl' ? 'Zstandard.jl x4' : null) : c;
+    if (!other || !idx.has([sec, ds, m, other].join('|')) || seen.has(sec + ds + impl)) continue;
+    seen.add(sec + ds + impl);
+    out.push({sec, ds, a: impl, b: other, label: impl.endsWith('x4') ? ds + ', 4 threads' : ds});
+  }
+  return out;
+}
+const speed = (v, s, p, m) => { const a = t(v, s, p.sec, p.ds, m, p.a), b = t(v, s, p.sec, p.ds, m, p.b); return a && b ? b / a : null; };
+
+function figs() {
+  const one = m => {
+    const ps = pairs(m, 'Zstandard.jl').filter(p => !p.a.endsWith('x4'));
+    const g = s => gmean(ps.map(p => speed(st.v, s, p, m)));
+    return {g0: g(START), g1: g(NOW), n: ps.length, f0: ps.filter(p => speed(st.v, START, p, m) > 1).length, f1: ps.filter(p => speed(st.v, NOW, p, m) > 1).length};
+  };
+  const a = one('memory'), b = one('stream');
+  document.getElementById('title').textContent = `ZstdInflate decodes at ${fmtR(a.g1)} Zstandard.jl's speed in memory and ${fmtR(b.g1)} streaming`;
+  document.getElementById('figs').innerHTML = [
+    [`${fmtR(a.g1)} <small>from ${fmtR(a.g0)}</small>`, `Speed against Zstandard.jl in memory, geometric mean of ${a.n} datasets, Julia ${st.v}`],
+    [`${fmtR(b.g1)} <small>from ${fmtR(b.g0)}</small>`, `The same when streaming through InflateZstdStream`],
+    [`${a.f1} of ${a.n} <small>from ${a.f0}</small>`, `Datasets where ZstdInflate beats Zstandard.jl in memory (${b.f1} of ${b.n} streaming)`],
+  ].map(([x, y]) => `<div class="fig"><b>${x}</b><span>${esc(y)}</span></div>`).join('');
+}
+
+// Chart 1: diverging bars on a log2 scale, 1/8x to 8x.
+const L = 3, PAD = 3;
+const xr = r => PAD + (Math.max(-L, Math.min(L, Math.log2(r))) + L) / (2 * L) * (100 - 2 * PAD);
+function ratioChart() {
+  const ps = pairs(st.m);
+  const ticks = [1 / 8, 1 / 4, 1 / 2, 1, 2, 4, 8];
+  const tl = r => r < 1 ? '1/' + (1 / r) + '×' : r + '×';
+  document.querySelector('#ax-ratio div').innerHTML = ticks.map(r => `<span style="left:${xr(r)}%">${tl(r)}</span>`).join('');
+  const grid = ticks.map(r => `<i class="g${r === 1 ? ' mid' : ''}" style="left:${xr(r)}%"></i>`).join('');
+  let html = '';
+  for (const [sec, name] of GROUPS) {
+    const rows = ps.filter(p => p.sec === sec);
+    if (!rows.length) continue;
+    html += `<div class="grp">${esc(name)}</div>`;
+    for (const p of rows) {
+      const r1 = speed(st.v, NOW, p, st.m), r0 = speed(st.v, START, p, st.m);
+      const x1 = xr(r1), c = xr(1), pos = r1 >= 1;
+      const bar = pos ? `left:${c}%;width:${x1 - c}%;border-radius:0 4px 4px 0;background:var(--s1)` : `left:${x1}%;width:${c - x1}%;border-radius:4px 0 0 4px;background:var(--neg)`;
+      const a1 = mib(p.sec, p.ds, st.m, p.a, t(st.v, NOW, p.sec, p.ds, st.m, p.a)), b1 = mib(p.sec, p.ds, st.m, p.b, t(st.v, NOW, p.sec, p.ds, st.m, p.b));
+      const tip = `<b>${esc(p.label)}</b><br>ZstdInflate ${fmtM(a1)} MiB/s<br>${esc(p.b)} ${fmtM(b1)} MiB/s<br>Now ${fmtR(r1)}, at the start ${fmtR(r0)}`;
+      html += `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(p.label)}: ${fmtR(r1)} now, ${fmtR(r0)} at the start"><span class="lab">${esc(p.label)}</span><div class="trk">${grid}<b class="bar" style="${bar}"></b><i class="was" style="left:${xr(r0)}%"></i></div><span class="val">${fmtR(r1)}</span></div>`;
+    }
+  }
+  document.getElementById('ratio').innerHTML = html;
+}
+
+// Chart 2: small multiples, one line per group across the stages.
+function series() {
+  return GROUPS.map(([sec, name]) => {
+    const ps = pairs(st.m).filter(p => p.sec === sec && !p.a.endsWith('x4'));
+    return {sec, name, n: ps.length, ys: STAGES.map(([s]) => gmean(ps.map(p => speed(st.v, s, p, st.m))))};
+  });
+}
+function multi() {
+  const S = series();
+  document.getElementById('multi').innerHTML = S.map(s => `<div><h3>${esc(s.name)}</h3><p>${s.n} datasets</p><svg data-sec="${s.sec}" role="img" aria-label="${esc(s.name)}: ${s.ys.map((y, i) => STAGES[i][1] + ' ' + fmtR(y)).join(', ')}"></svg></div>`).join('');
+  document.querySelectorAll('#multi svg').forEach(svg => ro.observe(svg));
+}
+function drawPanel(svg) {
+  const S = series(), s = S.find(x => x.sec === svg.dataset.sec);
+  const all = S.flatMap(x => x.ys).concat([1]);
+  const lo = Math.log(Math.min(...all) / 1.08), hi = Math.log(Math.max(...all) * 1.08);
+  const W = svg.clientWidth, H = 220, l = 40, r = 44, top = 14, bot = 30;
+  const X = i => l + i * (W - l - r) / (STAGES.length - 1);
+  const Y = y => top + (hi - Math.log(y)) / (hi - lo) * (H - top - bot);
+  const ticks = [0.25, 0.5, 0.75, 1, 1.5, 2, 3].filter(y => Math.log(y) > lo && Math.log(y) < hi);
+  let g = ticks.map(y => `<line x1="${l}" x2="${W - r}" y1="${Y(y)}" y2="${Y(y)}" stroke="var(--grid)"/><text x="${l - 6}" y="${Y(y) + 4}" text-anchor="end">${y}×</text>`).join('');
+  g += `<line x1="${l}" x2="${W - r}" y1="${Y(1)}" y2="${Y(1)}" stroke="var(--ink2)" stroke-width="1.5" stroke-dasharray="6 4"/>`;
+  const every = (W - l - r) / (STAGES.length - 1) < 60 ? 2 : 1;
+  g += STAGES.map(([, n], i) => i % every ? '' : `<text x="${X(i)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === STAGES.length - 1 ? 'end' : 'middle'}">${n}</text>`).join('');
+  g += `<polyline fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${s.ys.map((y, i) => X(i) + ',' + Y(y)).join(' ')}"/>`;
+  g += s.ys.map((y, i) => `<circle cx="${X(i)}" cy="${Y(y)}" r="5" fill="var(--s1)" stroke="var(--bg)" stroke-width="2"/>`).join('');
+  g += s.ys.map((y, i) => `<circle class="pt" tabindex="0" cx="${X(i)}" cy="${Y(y)}" r="14" fill="transparent" data-tip="${esc(`<b>${esc(s.name)}</b><br>After ${esc(STAGES[i][2])}<br>${fmtR(y)} ${esc(cmp())}'s speed`)}"/>`).join('');
+  const last = s.ys[s.ys.length - 1];
+  g += `<text class="end" x="${X(STAGES.length - 1) + 9}" y="${Y(last) + 4}">${fmtR(last)}</text>`;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.innerHTML = g;
+}
+const ro = new ResizeObserver(es => es.forEach(e => drawPanel(e.target)));
+document.getElementById('steps').innerHTML = STAGES.map(([, n, d]) => `<li><b>${esc(n)}</b>: ${esc(d)}</li>`).join('');
+
+// Chart 3: dot plot of in-memory throughput, log10 scale.
+function absChart() {
+  const impls = [['ZstdInflate', '--s1'], ['Zstandard.jl', '--s2'], ['libzstd', '--s3']];
+  const rows = [];
+  for (const [sec, name] of GROUPS) {
+    const ds = [...new Set(D.keys.filter(k => k[0] === sec && k[2] === 'memory' && k[3] === 'libzstd').map(k => k[1]))];
+    ds.forEach((d, j) => rows.push({sec, name: j ? null : name, ds: d, v: impls.map(([im]) => mib(sec, d, 'memory', im, t(st.v, NOW, sec, d, 'memory', im)))}));
+  }
+  const lo = 2, hi = Math.log10(30000);
+  const xl = x => 3 + (Math.log10(x) - lo) / (hi - lo) * 94;
+  const ticks = [100, 300, 1000, 3000, 10000, 30000];
+  document.querySelector('#ax-abs div').innerHTML = ticks.map(x => `<span style="left:${xl(x)}%">${x.toLocaleString('en-US')}</span>`).join('');
+  const grid = ticks.map(x => `<i class="g" style="left:${xl(x)}%"></i>`).join('');
+  document.getElementById('abs').innerHTML = rows.map(r => {
+    const tip = `<b>${esc(r.ds)}</b>` + impls.map(([im], i) => `<br>${esc(im)} ${fmtM(r.v[i])} MiB/s`).join('');
+    const dots = impls.map(([, c], i) => `<i class="dot" style="left:${xl(r.v[i])}%;top:${1 + 12 * i}px;background:var(${c})"></i>`).join('');
+    return (r.name ? `<div class="grp">${esc(r.name)}</div>` : '') + `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(r.ds)}: ${impls.map(([im], i) => im + ' ' + fmtM(r.v[i])).join(', ')} MiB/s"><span class="lab">${esc(r.ds)}</span><div class="trk tall">${grid}${dots}</div></div>`;
+  }).join('');
+}
+
+function table() {
+  const rows = D.keys.filter(k => k[2] === st.m && t(st.v, NOW, ...k.slice(0, 4)) != null);
+  document.getElementById('tbl').innerHTML = `<thead><tr><th>Group</th><th>Dataset</th><th>Library</th><th class="n">Start, MiB/s</th><th class="n">Now, MiB/s</th><th class="n">Time change</th></tr></thead><tbody>` +
+    rows.map(k => {
+      const t0 = t(st.v, START, ...k.slice(0, 4)), t1 = t(st.v, NOW, ...k.slice(0, 4));
+      const ch = t0 ? ((t1 / t0 - 1) * 100) : null;
+      return `<tr><td>${esc(GROUPS.find(g => g[0] === k[0])[1])}</td><td>${esc(k[1])}</td><td>${esc(k[3])}</td><td class="n">${t0 ? fmtM(k[4] / 2 ** 20 / (t0 / 1e9)) : ''}</td><td class="n">${fmtM(k[4] / 2 ** 20 / (t1 / 1e9))}</td><td class="n">${ch == null ? '' : (ch > 0 ? '+' : '') + ch.toFixed(1) + '%'}</td></tr>`;
+    }).join('') + '</tbody>';
+}
+
+function foot() {
+  const m = D.meta[st.v];
+  const p = document.getElementById('machine') || document.getElementById('foot').appendChild(Object.assign(document.createElement('p'), {id: 'machine'}));
+  p.textContent = `Julia ${m.julia}, ${m.threads} threads, ${m.cpu}, ${m.os === 'NT' ? 'Windows' : m.os}. Zstandard.jl ${m.Zstandard}, CodecZstd ${m.CodecZstd}, libzstd ${m.libzstd}. Benchmark data generated from ${m.corpus}.`;
+}
+
+function render() {
+  document.querySelectorAll('#ver button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === st.v));
+  document.querySelectorAll('#mode button').forEach(b => b.setAttribute('aria-pressed', b.dataset.m === st.m));
+  const c = cmp();
+  document.querySelectorAll('#cmp button').forEach(b => {
+    b.setAttribute('aria-pressed', b.dataset.c === c);
+    b.disabled = st.m === 'stream' && b.dataset.c === 'libzstd';
+    b.title = b.disabled ? 'libzstd was measured in memory only' : '';
+  });
+  document.getElementById('h-ratio').textContent = `Speed against ${c}, dataset by dataset`;
+  document.getElementById('s-ratio').textContent = `ZstdInflate's throughput as a multiple of ${c}'s. Right of the centre line, ZstdInflate is faster. The bar is now; the ring is where this work started.` + (c === 'Zstandard.jl' && st.m === 'memory' ? '' : ' The 4-thread rows appear only against Zstandard.jl in memory, the one other library run with threads.');
+  document.getElementById('k-fast').textContent = `Faster than ${c}`;
+  document.getElementById('s-steps').textContent = `Geometric mean of ZstdInflate's speed against ${c} over each group of datasets, after each change. The dashed line is parity.`;
+  figs(); ratioChart(); multi(); absChart(); table(); foot();
+  try { localStorage.setItem('zi-bench', JSON.stringify(st)); } catch (e) {}
+}
+document.getElementById('ver').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { st.v = b.dataset.v; render(); } });
+document.getElementById('cmp').addEventListener('click', e => { const b = e.target.closest('button'); if (b && !b.disabled) { st.c = b.dataset.c; render(); } });
+document.getElementById('mode').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { st.m = b.dataset.m; render(); } });
+
+const tip = document.getElementById('tip');
+const show = (el, x, y) => {
+  tip.innerHTML = el.dataset.tip; tip.style.display = 'block';
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.min(innerWidth - w - 8, Math.max(8, x + 14)) + 'px';
+  tip.style.top = (y + h + 20 > innerHeight ? y - h - 12 : y + 16) + 'px';
+};
+document.addEventListener('pointermove', e => { const el = e.target.closest('[data-tip]'); el ? show(el, e.clientX, e.clientY) : tip.style.display = 'none'; });
+document.addEventListener('focusin', e => { const el = e.target.closest('[data-tip]'); if (el) { const b = el.getBoundingClientRect(); show(el, b.left + b.width / 2, b.top + b.height / 2); } });
+document.addEventListener('focusout', () => tip.style.display = 'none');
+render();
+}
+</script>
+</body>
+</html>

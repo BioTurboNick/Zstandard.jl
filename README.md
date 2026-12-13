@@ -118,6 +118,7 @@ and libzstd directly are in [`test/performance/`](test/performance/):
 ```
 julia -t 4 test/performance/test_performance.jl [--quick] [--csv=out.csv] [filter...]
 julia test/performance/compare.jl before.csv after.csv   # compare two saved runs
+julia test/performance/plots.jl out.html dir name:label:description...   # chart several saved runs
 ```
 
 ## Scope and limitations
