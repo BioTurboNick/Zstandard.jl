@@ -13,22 +13,27 @@
 # The page compares ZstdInflate with each other implementation dataset by
 # dataset, shows how each step moved each group of datasets, shows the bytes
 # each library allocates per call (from runs that recorded them), and plots
-# in-memory throughput beside libzstd. It needs no network access to open.
+# in-memory throughput beside libzstd. Where the latest run recorded the middle
+# half of each benchmark's samples, the page draws it as the measurement's
+# noise. It needs no network access to open.
 
 function load(path)
     meta = Dict{String, String}()
-    rows = Pair{NTuple{4, String}, Tuple{Int, Int, Union{Int, Nothing}}}[]
+    rows = Pair{NTuple{4, String}, Tuple{Int, Int, Union{Int, Nothing}, Union{Vector{Int}, Nothing}}}[]
     for line in eachline(path)
         if startswith(line, "# ") && occursin('=', line)
             k, v = split(line[3:end], '='; limit = 2)
             meta[k] = v
         elseif !startswith(line, "#") && !startswith(line, "section,") && !isempty(line)
             f = split(line, ',')
-            # Runs saved before bytes_alloc was added have 8 fields.
-            length(f) in (8, 9) || error("$path: malformed line: $line")
+            # Runs saved before bytes_alloc was added have 8 fields, and
+            # before the sample percentiles were, 9.
+            length(f) in (8, 9, 11) || error("$path: malformed line: $line")
             f[8] == "ok" || continue
-            alloc = length(f) == 9 ? round(Int, parse(Float64, f[9])) : nothing
-            push!(rows, (f[1], f[2], f[3], f[4]) => (parse(Int, f[6]), round(Int, parse(Float64, f[7])), alloc))
+            ns(x) = round(Int, parse(Float64, x))
+            alloc = length(f) ≥ 9 ? ns(f[9]) : nothing
+            spread = length(f) == 11 ? [ns(f[10]), ns(f[11])] : nothing
+            push!(rows, (f[1], f[2], f[3], f[4]) => (parse(Int, f[6]), ns(f[7]), alloc, spread))
         end
     end
     return meta, rows
@@ -87,19 +92,22 @@ function main(args)
     index = Dict{NTuple{4, String}, Int}()
     times = Dict{Tuple{String, String}, Dict{Int, Int}}()
     allocs = Dict{Tuple{String, String}, Dict{Int, Int}}()
+    spreads = Dict{Tuple{String, String}, Dict{Int, Vector{Int}}}()
     meta = Dict{String, Dict{String, String}}()
     for v in versions, (name, _, _) in steps
         m, rows = load(joinpath(dir, "$name-$v.csv"))
         name == steps[end][1] && (meta[v] = m)
         t = times[(v, name)] = Dict{Int, Int}()
         a = allocs[(v, name)] = Dict{Int, Int}()
-        for (k, (bytes_out, ns, alloc)) in rows
+        q = spreads[(v, name)] = Dict{Int, Vector{Int}}()
+        for (k, (bytes_out, ns, alloc, spread)) in rows
             i = get!(index, k) do
                 push!(keys, (k..., bytes_out))
                 length(keys)
             end
             t[i] = ns
             alloc === nothing || (a[i] = alloc)
+            spread === nothing || (q[i] = spread)
         end
     end
 
@@ -110,6 +118,8 @@ function main(args)
         "times"  => [v => [name => [get(times[(v, name)], i, nothing) for i in eachindex(keys)]
                            for (name, _, _) in steps] for v in versions],
         "alloc"  => [v => [name => [get(allocs[(v, name)], i, nothing) for i in eachindex(keys)]
+                           for (name, _, _) in steps] for v in versions],
+        "spread" => [v => [name => [get(spreads[(v, name)], i, nothing) for i in eachindex(keys)]
                            for (name, _, _) in steps] for v in versions],
         "meta"   => [v => sort!(collect(meta[v])) for v in versions],
     ])
