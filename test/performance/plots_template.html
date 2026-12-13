@@ -55,6 +55,14 @@ h2{font-size:28px;line-height:1.15;margin:0 0 6px;font-weight:800}
 .val{font-size:13px;text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums}
 .vcol,.vcol .r,#ratio .r{grid-template-columns:minmax(120px,15rem) 1fr 4.5rem}
 .trk.tall{height:38px}
+.nz{position:absolute;top:14px;height:2px;background:var(--ink)}
+.nz::before,.nz::after{content:"";position:absolute;top:-4px;width:2px;height:10px;background:var(--ink)}
+.nz::before{left:0}.nz::after{right:0}
+.span{position:absolute;height:3px;border-radius:2px;opacity:.5}
+.key .wh{width:16px;height:2px;border-radius:0;background:var(--ink);position:relative;vertical-align:3px}
+.key .wh::before,.key .wh::after{content:"";position:absolute;top:-4px;width:2px;height:10px;background:var(--ink)}
+.key .wh::before{left:0}.key .wh::after{right:0}
+td.nz-c{color:var(--ink2)}
 .dot{position:absolute;width:13px;height:13px;margin-left:-6.5px;border-radius:50%;border:2px solid var(--bg)}
 .key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--ink2);margin:0 0 8px}
 .key i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-inline-end:6px;vertical-align:-1px}
@@ -108,7 +116,7 @@ footer p{max-width:80ch;margin:0 0 8px}
   <section>
     <h2 id="h-ratio">Speed against Zstandard.jl, dataset by dataset</h2>
     <p class="sub" id="s-ratio"></p>
-    <div class="key"><span><i class="sq" style="background:var(--s1)"></i><span id="k-fast">Faster</span></span><span><i class="sq" style="background:var(--neg)"></i>Slower</span><span><i class="ring"></i>At the start</span></div>
+    <div class="key"><span><i class="sq" style="background:var(--s1)"></i><span id="k-fast">Faster</span></span><span><i class="sq" style="background:var(--neg)"></i>Slower</span><span><i class="ring"></i>At the start</span><span id="k-noise"><i class="wh"></i>Noise: the middle half of samples</span></div>
     <div class="axis vcol" id="ax-ratio"><i></i><div></div><i></i></div>
     <div id="ratio"></div>
   </section>
@@ -122,7 +130,7 @@ footer p{max-width:80ch;margin:0 0 8px}
 
   <section>
     <h2>Throughput beside libzstd</h2>
-    <p class="sub">In-memory decoding in MiB/s, on a log scale. libzstd is the C library called directly; it runs in memory only, so this chart ignores the streaming switch. Each library has its own lane in a row, so close values never hide one another.</p>
+    <p class="sub">In-memory decoding in MiB/s, on a log scale. libzstd is the C library called directly; it runs in memory only, so this chart ignores the streaming switch. Each library has its own lane in a row, so close values never hide one another. The faint line through a dot spans the middle half of its samples.</p>
     <div class="key"><span><i style="background:var(--s1)"></i>ZstdInflate</span><span><i style="background:var(--s2)"></i>Zstandard.jl</span><span><i style="background:var(--s3)"></i>libzstd</span></div>
     <div class="axis" id="ax-abs"><i></i><div></div></div>
     <div id="abs"></div>
@@ -143,7 +151,7 @@ footer p{max-width:80ch;margin:0 0 8px}
 </main>
 
 <footer><div class="wrap" id="foot">
-  <p>Throughput is MiB of decompressed output per second, the median of the samples one run takes in 1 second. Each step is a single run per Julia version, not replicates. Run to run, the libraries that did not change move by up to ±10%, and by up to ±25% on 1 KB inputs: smaller differences are noise.</p>
+  <p>Throughput is MiB of decompressed output per second, the median of the samples one run takes in 1 second; a benchmark under 100 µs is timed in three more half-second rounds spread over the run, all its samples pooled, since the first measurement in a process runs slow for some libraries. Each step is a single run per Julia version, not replicates. How far that median moves from run to run differs by dataset: text decodes within a few percent every call, while an input that allocates its output afresh on every call has a cluster of calls several times slower than the rest, and its median moves by 10% or more. So the charts and the table show each latest measurement's noise as the middle half of its samples, the 25th to 75th percentile, where the run recorded it. A change that stays within that range is noise; the table marks it with ~. The range is a lower bound on the noise, not all of it: one process can run a benchmark steadily at a different speed from the next, which its own samples cannot show. Two runs of unchanged code put about one median in ten outside the other run's range: ZstdInflate's medians moved by up to 8% on Julia 1.13 and 14% on 1.11, the other libraries' by up to 19%.</p>
   <p>Averages are geometric means over the datasets measured at every step, so a large change on a few small inputs moves them noticeably; the per-dataset chart shows what they average over. A dataset added to the suite later appears in the per-dataset chart without a ring.</p>
   <p>libzstd never allocates its output: the caller sizes the buffer. The benchmark calls it as a caller holding only the compressed bytes must, sizing the buffer with ZSTD_decompressBound (exact when every frame records its size, every block at its maximum otherwise) and shrinking it to the decoded length without a copy. Runs saved before this method was adopted handed libzstd the true size instead. libzstd's code is the same at every step, so every step is compared with the latest run's libzstd, and the table's start column for libzstd may come from the old method.</p>
   <p>Allocation is the bytes a call allocates in the median sample, as Chairmarks reports them, over the size of the decompressed output.</p>
@@ -169,6 +177,11 @@ const fmtM = x => x >= 1000 ? Math.round(x).toLocaleString('en-US') : x >= 100 ?
 const gmean = a => Math.exp(a.reduce((s, x) => s + Math.log(x), 0) / a.length);
 // Bytes allocated per call; null where a step's run did not record them.
 const al = (v, s, sec, ds, m, impl) => { const i = idx.get([sec, ds, m, impl].join('|')); return i == null || !D.alloc ? null : D.alloc[v][s][i]; };
+// The middle half of a measurement's samples, [p25, p75] in ns; null where the
+// step's run did not record it.
+const sp = (v, s, sec, ds, m, impl) => { const i = idx.get([sec, ds, m, impl].join('|')); return i == null || !D.spread ? null : D.spread[v][s][i]; };
+// The range of speed ratios the two measurements' middle halves allow.
+const spreadR = (v, p, m) => { const a = sp(v, NOW, p.sec, p.ds, m, p.a), b = sp(v, NOW, p.sec, p.ds, m, p.b); return a && b ? [b[0] / a[1], b[1] / a[0]] : null; };
 const outB = (sec, ds, m, impl) => D.keys[idx.get([sec, ds, m, impl].join('|'))][4];
 const fmtB = b => b >= 2 ** 20 ? (b / 2 ** 20).toFixed(1) + ' MiB' : b >= 1024 ? (b / 1024).toFixed(0) + ' KiB' : b + ' B';
 let st = {v: VERSIONS[0], m: 'memory', c: 'Zstandard.jl'};
@@ -234,11 +247,15 @@ function ratioChart() {
       const x1 = xr(r1), c = xr(1), pos = r1 >= 1;
       const bar = pos ? `left:${c}%;width:${x1 - c}%;border-radius:0 4px 4px 0;background:var(--s1)` : `left:${x1}%;width:${c - x1}%;border-radius:4px 0 0 4px;background:var(--neg)`;
       const a1 = mib(p.sec, p.ds, st.m, p.a, t(st.v, NOW, p.sec, p.ds, st.m, p.a)), b1 = mib(p.sec, p.ds, st.m, p.b, t(st.v, NOW, p.sec, p.ds, st.m, p.b));
-      const tip = `<b>${esc(p.label)}</b><br>ZstdInflate ${fmtM(a1)} MiB/s<br>${esc(p.b)} ${fmtM(b1)} MiB/s<br>Now ${fmtR(r1)}, ${was}`;
-      html += `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(p.label)}: ${fmtR(r1)} now, ${was}"><span class="lab">${esc(p.label)}</span><div class="trk">${grid}<b class="bar" style="${bar}"></b>${r0 == null ? '' : `<i class="was" style="left:${xr(r0)}%"></i>`}</div><span class="val">${fmtR(r1)}</span></div>`;
+      const nz = spreadR(st.v, p, st.m);
+      const noise = nz ? `<br>Noise ${fmtR(nz[0])} to ${fmtR(nz[1])}` + (nz[0] <= 1 && nz[1] >= 1 ? ', which spans parity' : '') + (r0 != null && nz[0] <= r0 && r0 <= nz[1] ? '; the start is within it' : '') : '';
+      const tip = `<b>${esc(p.label)}</b><br>ZstdInflate ${fmtM(a1)} MiB/s<br>${esc(p.b)} ${fmtM(b1)} MiB/s<br>Now ${fmtR(r1)}, ${was}${noise}`;
+      const wh = nz ? `<i class="nz" style="left:${xr(nz[0])}%;width:${xr(nz[1]) - xr(nz[0])}%"></i>` : '';
+      html += `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(p.label)}: ${fmtR(r1)} now, ${was}${nz ? `, noise ${fmtR(nz[0])} to ${fmtR(nz[1])}` : ''}"><span class="lab">${esc(p.label)}</span><div class="trk">${grid}<b class="bar" style="${bar}"></b>${wh}${r0 == null ? '' : `<i class="was" style="left:${xr(r0)}%"></i>`}</div><span class="val">${fmtR(r1)}</span></div>`;
     }
   }
   document.getElementById('ratio').innerHTML = html;
+  document.getElementById('k-noise').hidden = !ps.some(p => spreadR(st.v, p, st.m));
 }
 
 // Chart 2: small multiples, one line per group across the stages.
@@ -282,7 +299,8 @@ function absChart() {
   const rows = [];
   for (const [sec, name] of GROUPS) {
     const ds = [...new Set(D.keys.filter(k => k[0] === sec && k[2] === 'memory' && k[3] === 'libzstd' && t(st.v, NOW, ...k.slice(0, 4)) != null).map(k => k[1]))];
-    ds.forEach((d, j) => rows.push({sec, name: j ? null : name, ds: d, v: impls.map(([im]) => mib(sec, d, 'memory', im, t(st.v, NOW, sec, d, 'memory', im)))}));
+    ds.forEach((d, j) => rows.push({sec, name: j ? null : name, ds: d, v: impls.map(([im]) => mib(sec, d, 'memory', im, t(st.v, NOW, sec, d, 'memory', im))),
+      q: impls.map(([im]) => { const q = sp(st.v, NOW, sec, d, 'memory', im); return q && [mib(sec, d, 'memory', im, q[1]), mib(sec, d, 'memory', im, q[0])]; })}));
   }
   const lo = 2, hi = Math.log10(30000);
   const xl = x => 3 + (Math.log10(x) - lo) / (hi - lo) * 94;
@@ -290,8 +308,9 @@ function absChart() {
   document.querySelector('#ax-abs div').innerHTML = ticks.map(x => `<span style="left:${xl(x)}%">${x.toLocaleString('en-US')}</span>`).join('');
   const grid = ticks.map(x => `<i class="g" style="left:${xl(x)}%"></i>`).join('');
   document.getElementById('abs').innerHTML = rows.map(r => {
-    const tip = `<b>${esc(r.ds)}</b>` + impls.map(([im], i) => `<br>${esc(im)} ${fmtM(r.v[i])} MiB/s`).join('');
-    const dots = impls.map(([, c], i) => `<i class="dot" style="left:${xl(r.v[i])}%;top:${1 + 12 * i}px;background:var(${c})"></i>`).join('');
+    const tip = `<b>${esc(r.ds)}</b>` + impls.map(([im], i) => `<br>${esc(im)} ${fmtM(r.v[i])} MiB/s` + (r.q[i] ? ` (${fmtM(r.q[i][0])} to ${fmtM(r.q[i][1])})` : '')).join('');
+    const spans = impls.map(([, c], i) => r.q[i] ? `<i class="span" style="left:${xl(r.q[i][0])}%;width:${xl(r.q[i][1]) - xl(r.q[i][0])}%;top:${6 + 12 * i}px;background:var(${c})"></i>` : '').join('');
+    const dots = spans + impls.map(([, c], i) => `<i class="dot" style="left:${xl(r.v[i])}%;top:${1 + 12 * i}px;background:var(${c})"></i>`).join('');
     return (r.name ? `<div class="grp">${esc(r.name)}</div>` : '') + `<div class="r" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(r.ds)}: ${impls.map(([im], i) => im + ' ' + fmtM(r.v[i])).join(', ')} MiB/s"><span class="lab">${esc(r.ds)}</span><div class="trk tall">${grid}${dots}</div></div>`;
   }).join('');
 }
@@ -329,11 +348,14 @@ function allocChart() {
 
 function table() {
   const rows = D.keys.filter(k => k[2] === st.m && t(st.v, NOW, ...k.slice(0, 4)) != null);
-  document.getElementById('tbl').innerHTML = `<thead><tr><th>Group</th><th>Dataset</th><th>Library</th><th class="n">Start, MiB/s</th><th class="n">Now, MiB/s</th><th class="n">Time change</th><th class="n">Allocated ÷ output</th></tr></thead><tbody>` +
+  document.getElementById('tbl').innerHTML = `<thead><tr><th>Group</th><th>Dataset</th><th>Library</th><th class="n">Start, MiB/s</th><th class="n">Now, MiB/s</th><th class="n">Middle half of samples, MiB/s</th><th class="n">Time change</th><th class="n">Allocated ÷ output</th></tr></thead><tbody>` +
     rows.map(k => {
       const t0 = t(st.v, START, ...k.slice(0, 4)), t1 = t(st.v, NOW, ...k.slice(0, 4));
       const ch = t0 ? ((t1 / t0 - 1) * 100) : null, a1 = al(st.v, NOW, ...k.slice(0, 4));
-      return `<tr><td>${esc(GROUPS.find(g => g[0] === k[0])[1])}</td><td>${esc(k[1])}</td><td>${esc(k[3])}</td><td class="n">${t0 ? fmtM(k[4] / 2 ** 20 / (t0 / 1e9)) : ''}</td><td class="n">${fmtM(k[4] / 2 ** 20 / (t1 / 1e9))}</td><td class="n">${ch == null ? '' : (ch > 0 ? '+' : '') + ch.toFixed(1) + '%'}</td><td class="n">${a1 == null ? '' : fmtR(a1 / k[4])}</td></tr>`;
+      const q = sp(st.v, NOW, ...k.slice(0, 4)), mb = ns => fmtM(k[4] / 2 ** 20 / (ns / 1e9));
+      // A start time inside the latest run's middle half is a change within noise.
+      const quiet = q && t0 && q[0] <= t0 && t0 <= q[1];
+      return `<tr><td>${esc(GROUPS.find(g => g[0] === k[0])[1])}</td><td>${esc(k[1])}</td><td>${esc(k[3])}</td><td class="n">${t0 ? mb(t0) : ''}</td><td class="n">${mb(t1)}</td><td class="n">${q ? mb(q[1]) + '–' + mb(q[0]) : ''}</td><td class="n${quiet ? ' nz-c' : ''}">${ch == null ? '' : (quiet ? '~ ' : '') + (ch > 0 ? '+' : '') + ch.toFixed(1) + '%'}</td><td class="n">${a1 == null ? '' : fmtR(a1 / k[4])}</td></tr>`;
     }).join('') + '</tbody>';
 }
 
