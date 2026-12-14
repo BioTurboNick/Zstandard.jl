@@ -9,10 +9,10 @@
 @inline _shr(x::Vec{X, UInt64}, n::Int64)         where X = x >>> (n & Int64(63))
 @inline _shr(x::Vec{X, UInt64}, n::Vec{X, Int64}) where X = x >>> (n & 63)
 
-# Return x unchanged, through an empty inline-assembly statement that LLVM
-# cannot see into. It costs nothing at run time, but stops LLVM's SLP
-# vectorizer from packing independent scalar chains into one vector register.
-# Use it where that packing is slower than the scalar code.
+# Blocks LLVM from optimizing the expression producing the passed value,
+# so that it cannot vectorize across independent scalar chains. Use it where
+# the vectorization is slower than the scalar code.
+# Julia issue #65679
 @inline _opaque(x::UInt64) = Base.llvmcall("""
     %2 = call i64 asm "", "=r,0"(i64 %0)
     ret i64 %2""", UInt64, Tuple{UInt64}, x)
