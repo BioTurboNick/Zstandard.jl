@@ -966,10 +966,8 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
             dst = outp + (wpos - 1)
             src = outp + (match_pos - 1)
             if offset ≥ 16
-                # 16-byte chunks, also when the match overlaps itself: each
-                # chunk's source then ends at least 16 bytes behind its
-                # destination, so it reads only bytes already written. Long
-                # matches that do not overlap go to memcpy, which is faster.
+                # 16-byte chunks, even when match overlaps itself so it reads only bytes
+                # already written. Others go to memcpy, which is faster.
                 if ml ≤ 32 || offset < ml
                     _overlapcopy16!(dst, src, ml)
                 else
