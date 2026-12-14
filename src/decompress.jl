@@ -968,25 +968,20 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
                 # libc memcpy FFI call; for larger copies memcpy wins (wider SIMD).
                 if ml ≤ 64
                     _wildcopy16!(outp + (wpos - 1), outp + (match_pos - 1), ml)
-                    _wildcopy16!(outp + (wpos - 1), outp + (match_pos - 1), ml)
                 else
-                    Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), ml)
                     Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), ml)
                 end
             elseif offset == 1
                 # Single-byte repeat: fill
-                ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), outp + (wpos - 1), unsafe_load(outp + (match_pos - 1)), ml)
                 ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), outp + (wpos - 1), unsafe_load(outp + (match_pos - 1)), ml)
             else
                 # Overlapping repeat pattern: copy base pattern once, then
                 # keep doubling by copying already-written output. Each
                 # memcpy is non-overlapping (filled bytes precede dest).
                 Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), offset)
-                Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), offset)
                 filled = offset
                 while filled < ml
                     to_copy = min(filled, ml - filled)
-                    Base.memcpy(outp + (wpos - 1 + filled), outp + (wpos - 1), to_copy)
                     Base.memcpy(outp + (wpos - 1 + filled), outp + (wpos - 1), to_copy)
                     filled += to_copy
                 end
