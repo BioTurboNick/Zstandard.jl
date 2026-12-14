@@ -782,13 +782,11 @@ end
     throw(ArgumentError("zstd: block decompressed size exceeds maximum (128 KB)"))
 end
 
-# A reverse bitstream read the way libzstd's BIT_DStream reads it: an 8-byte
-# window loaded from `ptr`, and how many of its bits, from the top, have been
-# consumed. Reloading moves the window down by whole consumed bytes and loads
-# it again, so the only state carried from one read to the next is a pointer
-# and a count; the bits themselves come straight from memory. Once the window
-# reaches the start of the stream it stays there, and reading past the end
-# makes `consumed` exceed 64, which the caller checks.
+# A reverse bitstream read as an 8-byte window loaded from `ptr`, and how many
+# of its bits have been consumed. Reloading moves the window by whole consumed
+# bytes and loads it again, so the only carried state is a pointer and a count.
+# Once the window reaches the start of the stream it stays there. Reading past
+# the end makes `consumed` exceed 64, which the caller can check.
 @inline function _bitd_reload(bits::UInt64, consumed::Int, ptr::Ptr{UInt8}, start::Ptr{UInt8})
     consumed > 64 && return bits, consumed, ptr
     if ptr ≥ start + 8
@@ -820,18 +818,15 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
     rep      = state.rep
     dict     = state.dict_content
     dict_len = length(dict)
-    # Raw pointers to the tables, the output and the literals, taken once. The
-    # copies below store through raw pointers, which LLVM must assume can change
-    # any object; reaching the tables and arrays through their objects would
-    # reload each object's fields after every copy, on the loop's critical path.
+    # Raw pointers to the tables, the output and the literals. The copies below
+    # store through raw pointers; reaching the tables and arrays through their
+    # objects would reload each object's fields after every copy.
     ll_src = _entry_source(ll_tab)
     ml_src = _entry_source(ml_tab)
     of_src = _entry_source(of_tab)
     outp   = pointer(out)
     litp   = pointer(literals)
-    # Carry on from where `rb` is, in the window form above: the bits consumed
-    # so far, counted from the top of the stream's last 8 bytes (a stream
-    # shorter than that counts as zero-padded at the top).
+    # Carry on from where `rb` is; a stream shorter than 8 bytes is zero-padded.
     seq_data = rb.data
     len      = length(seq_data)
     start    = pointer(seq_data)
@@ -902,7 +897,7 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
 
         # Copy ll literal bytes. out and literals are distinct arrays so no overlap is possible.
         # Always copy the first 16 literal bytes: ll ≤ 16 is the common case,
-        # and an unconditional copy spares a hard-to-predict branch on ll.
+        # and an unconditional copy avoids a hard-to-predict branch on ll.
         vstore(vload(Vec{16, UInt8}, litp + (lit_pos - 1)), outp + (wpos - 1))
         ll > 16 && _wildcopy16!(outp + (wpos + 15), litp + (lit_pos + 15), ll - 16)
         wpos    += ll
@@ -991,8 +986,8 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
         end
     end
 
-    # Reading past the end of the stream shows only now, as more bits
-    # consumed than the window holds; what was decoded from them is discarded.
+    # Detect if we read past the end of the stream;
+    # signal to caller to discard the bytes decoded from that region.
     consumed > 64 && _throw_seq_bitstream()
 
     # Publish the repeat offsets once, after the whole block.
