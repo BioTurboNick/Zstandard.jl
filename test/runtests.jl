@@ -597,6 +597,17 @@ end
     fcs_absent_both = vcat(fcs_absent_a, fcs_absent_b)
     @test inflate_zstd(fcs_absent_both; nthreads=2) == expected_two
 
+    # FCS-absent frames each get their own buffer in parallel mode; sizing it
+    # from the compression ratio must extrapolate over that frame alone, not
+    # every frame after it (which once made 8 frames allocate ~20x their output).
+    # Text-like data compressing about 3x, so that the ratio does not clamp.
+    rng = Xoshiro(11)
+    words = [String(rand(rng, 'a':'z', rand(rng, 2:9))) for _ in 1:2000]
+    big = Vector{UInt8}(join(rand(rng, words, 200_000), ' '))[1:1 << 20]
+    many = reduce(vcat, [compress_no_fcs(big) for _ in 1:8])
+    @test inflate_zstd(many; nthreads=2) == repeat(big, 8)
+    @test (@allocated inflate_zstd(many; nthreads=2)) < 6 * 8 * length(big)
+
     # AC6.1: skippable frames interleaved with zstd frames → parallel output matches serial
     skip = UInt8[0x50, 0x2A, 0x4D, 0x18, 0x01, 0x00, 0x00, 0x00, 0xFF]
     interleaved = vcat(skip, frame_a, skip, frame_b, skip)

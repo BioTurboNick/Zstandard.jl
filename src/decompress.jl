@@ -141,7 +141,9 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
                 Threads.@spawn Base.acquire(sem) do
                     buf = UInt8[]
                     frame.fcs > 0 && sizehint!(buf, frame.fcs)
-                    _decompress_frame!(data, frame.data_start, buf, d)
+                    # Skippable frames between, if any, only loosen the bound.
+                    frame_end = i < length(frames) ? frames[i + 1].data_start - 1 : length(data)
+                    _decompress_frame!(data, frame.data_start, buf, d; input_end = frame_end)
                     frame_bufs[i] = buf
                 end
             end
@@ -400,9 +402,12 @@ function _scan_frames(data::Vector{UInt8}, pos::Int, dict::Union{ZstdDict, Nothi
 end
 
 # RFC 8878 §3.1.1
+# `input_end` is the last byte of `data` whose decoded output goes into `out`
+# (see the buffer extrapolation below).
 function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
                             dict::Union{ZstdDict, Nothing} = nothing,
-                            scratch::Union{DecompressState, Nothing} = nothing)
+                            scratch::Union{DecompressState, Nothing} = nothing;
+                            input_end::Int = length(data))
     # Magic number (4 bytes, little-endian)
     magic = _read_magic(data, pos)
     magic == ZSTD_MAGIC ||
@@ -445,10 +450,13 @@ function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
         #
         # Once a block or two has been decoded the frame's own compression ratio
         # is known, so extrapolate the rest of the buffer from it in one step.
-        # `remaining` counts every byte left in `data`; for concatenated frames
-        # that includes bytes belonging to later frames, but those append to
-        # this same `out`, so extrapolating over all of them estimates the final
-        # length rather than overshooting it.
+        # `remaining` counts every byte left up to `input_end`. For serial
+        # decoding that is the end of `data`, which includes bytes belonging to
+        # later frames, but those append to this same `out`, so extrapolating
+        # over all of them estimates the final length rather than overshooting
+        # it. The parallel path gives each frame its own `out`, and so passes
+        # the frame's own end: extrapolating over later frames there would size
+        # every frame's buffer for the rest of the input.
         #
         # The guess is only as good as the ratio, and a degenerate opening block
         # (an RLE block is 128 KB of output from three bytes of input) would
@@ -461,7 +469,7 @@ function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
             produced = wpos - 1 - frame_start
             consumed = pos - data_start
             if produced ≥ ZSTD_BLOCKSIZE_MAX && consumed > 0
-                remaining = length(data) - pos + 1
+                remaining = max(input_end - pos + 1, 0)
                 rest   = min(widemul(remaining, produced) ÷ consumed,
                              widemul(remaining, _GROWTH_RATIO_CLAMP))
                 target = frame_start + produced +
