@@ -141,8 +141,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
                 Threads.@spawn Base.acquire(sem) do
                     buf = UInt8[]
                     frame.fcs > 0 && sizehint!(buf, frame.fcs)
-                    # This frame ends before the next one starts (skippable
-                    # frames between them, if any, only loosen the bound).
+                    # Skippable frames between, if any, only loosen the bound.
                     frame_end = i < length(frames) ? frames[i + 1].data_start - 1 : length(data)
                     _decompress_frame!(data, frame.data_start, buf, d; input_end = frame_end)
                     frame_bufs[i] = buf
