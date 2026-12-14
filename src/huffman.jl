@@ -254,13 +254,6 @@ end
 # a `Vec{4,Int}` replaces four `addq` with one `vpaddq` -- itself no slower than
 # the adds it stands in for -- and pays for those three saved instructions with
 # four extracts and four reinserts, every iteration.
-#
-# LLVM does not always agree. From Julia 1.13 its SLP vectorizer packs the four
-# bit containers into one ymm register on its own, which turns each round of
-# table lookups into a `vpgatherqd` and halves throughput (gathers are slow on
-# x86, and slower still under the Downfall microcode mitigation). The `_opaque`
-# barrier on each container after every round prevents it. A test in
-# test/runtests.jl fails if gathers come back.
 @inline function _decode_phase1!(rb::ReverseBitReaderX{4, T}, ht::HuffmanTable{L},
                                   out::Vector{UInt8}, oi::NTuple{4, Int},
                                   safeends::NTuple{4, Int}) where {L, T}
@@ -327,8 +320,8 @@ end
                     b2 = _shl(b2, Int(t2 >> 16)); q2 += Int(t2 >> 24)
                     b3 = _shl(b3, Int(t3 >> 16)); q3 += Int(t3 >> 24)
                     b4 = _shl(b4, Int(t4 >> 16)); q4 += Int(t4 >> 24)
-                    # Keep the four streams scalar (see the comment above the
-                    # function).
+                    # Keep the four streams scalar; LLVM on Julia 1.12+ was
+                    # vectorizing them with slower instructions
                     b1 = _opaque(b1); b2 = _opaque(b2)
                     b3 = _opaque(b3); b4 = _opaque(b4)
                 end
