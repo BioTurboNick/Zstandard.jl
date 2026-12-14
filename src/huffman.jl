@@ -236,11 +236,10 @@ function _read_fse_weights!(weights::Vector{UInt8}, br::ForwardBitReader, byte_l
     state2 = dist_table_init!(rb, t)
 
     # The two interleaved states decode until the stream is overrun, then the
-    # other state gives one last symbol (RFC 8878 §4.2.1.2). The bits are read
-    # in libzstd's window form (_bitd_reload in decompress.jl), carrying on from
-    # where `rb` is: a weight table's log is at most 6, so a pair of reads takes
-    # at most 12 bits and one reload before each pair suffices, and overrunning
-    # the stream is `consumed` passing 64 with the window at its start.
+    # other state gives one last symbol (RFC 8878 §4.2.1.2). The bits are by
+    # carrying on from `rb`'s position: a weight table's log is at most 6, so
+    # a pair of reads takes at most 12 bits and one reload before each pair
+    # suffices, and `consumed` > 64 indicates the stream is overrun.
     data = rb.data
     len = length(data)
     start = pointer(data)
@@ -263,17 +262,23 @@ function _read_fse_weights!(weights::Vector{UInt8}, br::ForwardBitReader, byte_l
         @inbounds while true
             bits, consumed, bptr = _bitd_reload(bits, consumed, bptr, start)
             e1 = entries[state1 + 1]
-            n += 1; weights[n] = _fse_base(e1) % UInt8
-            state1 = _fse_next(e1) + _bitd_peek(bits, consumed, _fse_nb(e1)); consumed += _fse_nb(e1)
+            n += 1
+            weights[n] = _fse_base(e1) % UInt8
+            state1 = _fse_next(e1) + _bitd_peek(bits, consumed, _fse_nb(e1))
+            consumed += _fse_nb(e1)
             if consumed > 64 || n ≥ 255
-                n += 1; weights[n] = _fse_base(entries[state2 + 1]) % UInt8
+                n += 1
+                weights[n] = _fse_base(entries[state2 + 1]) % UInt8
                 break
             end
             e2 = entries[state2 + 1]
-            n += 1; weights[n] = _fse_base(e2) % UInt8
-            state2 = _fse_next(e2) + _bitd_peek(bits, consumed, _fse_nb(e2)); consumed += _fse_nb(e2)
+            n += 1
+            weights[n] = _fse_base(e2) % UInt8
+            state2 = _fse_next(e2) + _bitd_peek(bits, consumed, _fse_nb(e2))
+            consumed += _fse_nb(e2)
             if consumed > 64 || n ≥ 255
-                n += 1; weights[n] = _fse_base(entries[state1 + 1]) % UInt8
+                n += 1
+                weights[n] = _fse_base(entries[state1 + 1]) % UInt8
                 break
             end
         end
