@@ -225,6 +225,15 @@ end
 @inline dist_table_init!(::ReverseBitReader, ::RLEDistTable) = 0
 @inline dist_table_entry(t::RLEDistTable, ::Int) = t.entry
 
+# For a hot loop: what to look entries up in (the entries' raw pointer, or an
+# RLE table's one entry), and the lookup itself. The caller keeps the table
+# alive (GC.@preserve) while it uses the pointer, and the state is in range by
+# construction, as for dist_table_entry under @inbounds.
+@inline _entry_source(t::FSEDistTable) = pointer(t.entries)
+@inline _entry_source(t::RLEDistTable) = t.entry
+@inline _entry_at(p::Ptr{UInt64}, state::Int) = unsafe_load(p, state + 1)
+@inline _entry_at(e::UInt64, ::Int) = e
+
 # For the Huffman weight table (built with `RawSym`) the symbol is baked into `base_value`.
 @inline dist_table_peek(t::FSEDistTable, state::Int) = _fse_base(dist_table_entry(t, state))
 
