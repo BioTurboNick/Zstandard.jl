@@ -33,11 +33,7 @@ end
 
 Base.@propagate_inbounds Base.getindex(ht::HuffmanTable, args...) = getindex(ht.decode_table, args...)
 
-# Build a dual-symbol Huffman decode table from a weight array. With
-# `table_buffers` (one slot per table log, `nothing` until first used) the
-# table is built into the buffer kept for its log, replacing what that buffer
-# held, rather than into a new array; a decoder state keeps them, since only its
-# latest table is ever used again.
+# Build a dual-symbol Huffman decode table from a weight array.
 function build_huffman_table!(weights::Vector{UInt8}, max_bits::Int;
                               table_buffers::Union{Nothing, Vector{Any}} = nothing, kwargs...)
     max_bits > 0 ||
@@ -49,9 +45,10 @@ function build_huffman_table!(weights::Vector{UInt8}, max_bits::Int;
     if table_buffers === nothing
         v = Vector{HuffmanTableEntry{max_bits}}(undef, table_size)
     else
-        v = table_buffers[max_bits]
-        v === nothing &&
-            (v = table_buffers[max_bits] = Vector{HuffmanTableEntry{max_bits}}(undef, table_size))
+        v = @something(
+            table_buffers[max_bits],
+            table_buffers[max_bits] = Vector{HuffmanTableEntry{max_bits}}(undef, table_size)
+        )
     end
     # Keep a function barrier between the runtime value and function working on the concrete type
     return build_huffman_table!(v, weights; kwargs...)
@@ -59,23 +56,27 @@ end
 
 function build_huffman_table!(decode_table::DenseVector{HuffmanTableEntry{L}}, weights::Vector{UInt8};
                                scratch_buffers::Union{Nothing, Tuple{AbstractVector{Int}, AbstractVector{Int}, AbstractVector{UInt8}}} = nothing) where L
-    # Symbols are laid out by rank (weight) w, lowest first, and each takes a
-    # run of 2^(w-1) entries: its code is n = L - w + 1 bits long, and the
-    # entries in its run are all the ways the remaining L - n bits can go.
+    # The table is indexed by the next L bits of input; each entry holds the
+    # one or two symbols those bits start with.
     #
-    # Those remaining bits begin the next symbol's code. Read on their own,
-    # they index the same layout at a stride of 2^n, so over a symbol's run
-    # the next symbols fall into runs too, in layout order: a symbol of rank
-    # w2 > n gets 2^(w2-1-n) entries, and the entries before the first of
-    # these, whose next code is too long to fit, get no second symbol. So the
-    # whole table is a few constant runs per symbol. (libzstd's
-    # HUF_readDTableX2 builds its two-symbol table the same way.)
+    # Symbols are sorted by weight w, lowest first. A symbol of weight w has a
+    # code n = L - w + 1 bits long, so its entry span is 2^(w-1) consecutive
+    # entries: one for each value of the L - n bits after its code.
+    #
+    # Those bits are the start of the next code, and they count up through
+    # the entry span. So the second symbol also changes only in consecutive
+    # stretches, in the same sorted order: a symbol of weight w2 > n fills
+    # 2^(w2-1-n) entries. The first entries in the entry span, where the next
+    # code is too long to fit, hold just one symbol.
+    #
+    # Each entry span is therefore a few stretches of identical entries,
+    # filled directly. (libzstd's HUF_readDTableX2 does the same.)
     if isa(scratch_buffers, Tuple{AbstractVector{Int}, AbstractVector{Int}, AbstractVector{UInt8}})
-        rank_end    = fill!(resize!(scratch_buffers[1], L + 1), 0)
+        weight_end  = fill!(resize!(scratch_buffers[1], L + 1), 0)
         entry_start = resize!(scratch_buffers[2], L + 1)
         sorted      = resize!(scratch_buffers[3], length(weights))
     else
-        rank_end    = zeros(Int, L + 1)
+        weight_end  = zeros(Int, L + 1)
         entry_start = Vector{Int}(undef, L + 1)
         sorted      = Vector{UInt8}(undef, length(weights))
     end
@@ -84,27 +85,27 @@ function build_huffman_table!(decode_table::DenseVector{HuffmanTableEntry{L}}, w
             w > 0 || continue
             w ≤ L ||
                 throw(ArgumentError("zstd: Huffman weight $w exceeds table log ($L)"))
-            rank_end[w] += 1
+            weight_end[w] += 1
         end
-        # Where each rank starts, in symbols (rank_end, for now) and in table
+        # Where each weight starts, in symbols (weight_end, for now) and in table
         # entries (entry_start; index L + 1 is the end of the table).
         nsyms = 0
         nentries = 0
         for w in 1:L + 1
-            c = w ≤ L ? rank_end[w] : 0
-            rank_end[w] = nsyms
+            c = w ≤ L ? weight_end[w] : 0
+            weight_end[w] = nsyms
             entry_start[w] = nentries
             nsyms += c
             nentries += c << (w - 1)
         end
         nentries ≤ length(decode_table) ||
             throw(ArgumentError("zstd: invalid Huffman weight sum"))
-        # The symbols in layout order. Afterwards rank_end[w] is where rank w
-        # ends in `sorted`, which is where rank w + 1 starts.
+        # The symbols in layout order. Afterwards weight_end[w] is where weight w
+        # ends in `sorted`, which is where weight w + 1 starts.
         for (i, w) ∈ enumerate(weights)
             w > 0 || continue
-            rank_end[w] += 1
-            sorted[rank_end[w]] = UInt8(i - 1)
+            weight_end[w] += 1
+            sorted[weight_end[w]] = UInt8(i - 1)
         end
 
         pos = 0
@@ -113,17 +114,17 @@ function build_huffman_table!(decode_table::DenseVector{HuffmanTableEntry{L}}, w
             s1 = sorted[k]
             w1 = Int(weights[s1 + 1])
             n1 = L - w1 + 1
-            run = 1 << (w1 - 1)
+            entry_span = 1 << (w1 - 1)
             first = pos
             single = HuffmanTableEntry{L}((s1, 0x00), UInt8(n1), 0x01)
             # Entries whose next code is longer than the L - n1 bits left.
-            nsingle = w1 == 1 ? run : entry_start[n1 + 1] >> n1
+            nsingle = w1 == 1 ? entry_span : entry_start[n1 + 1] >> n1
             for e in pos + 1:pos + nsingle
                 decode_table[e] = single
             end
             p = pos + nsingle
             if w1 > 1
-                for j in rank_end[n1] + 1:nsyms   # the symbols of rank n1 + 1 and up
+                for j in weight_end[n1] + 1:nsyms   # the symbols of weight n1 + 1 and up
                     s2 = sorted[j]
                     w2 = Int(weights[s2 + 1])
                     len = 1 << (w2 - 1 - n1)
@@ -134,24 +135,23 @@ function build_huffman_table!(decode_table::DenseVector{HuffmanTableEntry{L}}, w
                     p += len
                 end
             end
-            pos += run
+            pos += entry_span
             k += 1
-            # The other symbols of this rank get the same runs, with their own
-            # first symbol: copy the run just built, replacing that byte.
+            # The other symbols of this weight get entry spans laid out the
+            # same, with their own first symbol
             GC.@preserve decode_table begin
                 t = Ptr{UInt32}(pointer(decode_table))
                 while k ≤ nsyms && weights[sorted[k] + 1] == w1
                     s = UInt32(sorted[k])
-                    for e in 0:run - 1
+                    for e in 0:entry_span - 1
                         unsafe_store!(t, (unsafe_load(t, first + e + 1) & 0xffffff00) | s, pos + e + 1)
                     end
-                    pos += run
+                    pos += entry_span
                     k += 1
                 end
             end
         end
-        # Entries no symbol claims: only when a lone symbol has the table to
-        # itself (see _infer_last_weight).
+        # Final symbol, if any; has no stored weight.
         for e in pos + 1:length(decode_table)
             decode_table[e] = HuffmanTableEntry{L}()
         end

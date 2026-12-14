@@ -26,7 +26,7 @@ mutable struct DecompressState
     huf_rank_start::Vector{Int}
     huf_weights::Vector{UInt8}
     huf_sorted::Vector{UInt8}     # build_huffman_table!'s symbols in table order
-    huf_tables::Vector{Any}       # a Huffman table buffer per table log, built on first use
+    huf_tables::Vector{Any}       # a Huffman table buffer per table log
     huf_fse::FSEDistTable         # the FSE table that decodes Huffman weights
 
     # Reusable FSE decode tables, one per sequence field. These
