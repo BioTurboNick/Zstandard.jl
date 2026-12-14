@@ -48,3 +48,34 @@ splitbyte(b::UInt8) = b & 0x0F, b >> 4
     end
     k < n && @inbounds vstore(vload(Vec{16, UInt8}, src + n - 16), dst + n - 16)
 end
+
+# Copy a match of n ≥ 1 bytes from src to dst in whole 16-byte chunks, writing
+# up to 15 bytes past dst + n.
+@inline function _overlapcopy16!(dst::Ptr{UInt8}, src::Ptr{UInt8}, n::Int)
+    k = 0
+    while true
+        @inbounds vstore(vload(Vec{16, UInt8}, src + k), dst + k)
+        k += 16
+        k ≥ n && break
+    end
+end
+
+# Copy a match of n bytes whose source starts `offset` < 16 bytes behind dst,
+# so that the output repeats with period `offset`. Copy bytewise up to a period
+# of at least 8, then in 8-byte chunks from that period back, writing up to 7 bytes
+# past dst + n.
+@inline function _shortperiodcopy!(dst::Ptr{UInt8}, src::Ptr{UInt8}, offset::Int, n::Int)
+    period = offset
+    while period < 8
+        period += offset
+    end
+    m = min(n, period)
+    for i in 0:m - 1
+        unsafe_store!(dst + i, unsafe_load(src + i))
+    end
+    k = m
+    while k < n
+        unsafe_store!(Ptr{UInt64}(dst + k), unsafe_load(Ptr{UInt64}(dst + k - period)))
+        k += 8
+    end
+end

@@ -963,28 +963,21 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
                 match_pos += 1
             end
         else
-            if offset ≥ ml
-                # Non-overlapping match. For short copies, _wildcopy16! avoids the
-                # libc memcpy FFI call; for larger copies memcpy wins (wider SIMD).
-                if ml ≤ 64
-                    _wildcopy16!(outp + (wpos - 1), outp + (match_pos - 1), ml)
+            dst = outp + (wpos - 1)
+            src = outp + (match_pos - 1)
+            if offset ≥ 16
+                # 16-byte chunks, even when match overlaps itself so it reads only bytes
+                # already written. Others go to memcpy, which is faster.
+                if ml ≤ 32 || offset < ml
+                    _overlapcopy16!(dst, src, ml)
                 else
-                    Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), ml)
+                    Base.memcpy(dst, src, ml)
                 end
             elseif offset == 1
                 # Single-byte repeat: fill
-                ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), outp + (wpos - 1), unsafe_load(outp + (match_pos - 1)), ml)
+                ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), dst, unsafe_load(src), ml)
             else
-                # Overlapping repeat pattern: copy base pattern once, then
-                # keep doubling by copying already-written output. Each
-                # memcpy is non-overlapping (filled bytes precede dest).
-                Base.memcpy(outp + (wpos - 1), outp + (match_pos - 1), offset)
-                filled = offset
-                while filled < ml
-                    to_copy = min(filled, ml - filled)
-                    Base.memcpy(outp + (wpos - 1 + filled), outp + (wpos - 1), to_copy)
-                    filled += to_copy
-                end
+                _shortperiodcopy!(dst, src, offset, ml)
             end
             wpos += ml
         end
