@@ -320,6 +320,10 @@ end
                     b2 = _shl(b2, Int(t2 >> 16)); q2 += Int(t2 >> 24)
                     b3 = _shl(b3, Int(t3 >> 16)); q3 += Int(t3 >> 24)
                     b4 = _shl(b4, Int(t4 >> 16)); q4 += Int(t4 >> 24)
+                    # Keep the four streams scalar; LLVM on Julia 1.12+ was
+                    # vectorizing them with slower instructions
+                    b1 = _opaque(b1); b2 = _opaque(b2)
+                    b3 = _opaque(b3); b4 = _opaque(b4)
                 end
             end
         end
