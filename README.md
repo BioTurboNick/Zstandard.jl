@@ -112,8 +112,8 @@ This package was inspired by [Inflate.jl](https://github.com/GunnarFarneback/Inf
 - Want a TranscodingStreams-compatible interface.
 - Want a battle-tested C library backing.
 
-Benchmarks comparing ZstdInflate.jl with CodecZstd.jl (and with Zstandard.jl,
-another pure Julia implementation) are in [`test/performance/`](test/performance/):
+Benchmarks comparing ZstdInflate.jl with CodecZstd.jl, Zstandard.jl (another pure Julia implementation),
+and libzstd directly are in [`test/performance/`](test/performance/):
 
 ```
 julia -t 4 test/performance/test_performance.jl [--quick] [--csv=out.csv] [filter...]
