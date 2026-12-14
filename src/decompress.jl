@@ -25,7 +25,9 @@ mutable struct DecompressState
     huf_rank_count::Vector{Int}
     huf_rank_start::Vector{Int}
     huf_weights::Vector{UInt8}
-    huf_nbits_sym1::Vector{UInt8} # build_huffman_table!'s pass-1 stream_nbits snapshot
+    huf_sorted::Vector{UInt8}     # build_huffman_table!'s symbols in table order
+    huf_tables::Vector{Any}       # a Huffman table buffer per table log
+    huf_fse::FSEDistTable         # the FSE table that decodes Huffman weights
 
     # Reusable FSE decode tables, one per sequence field. These
     # are the storage that FSE_Compressed-mode blocks are built into; the
@@ -68,7 +70,9 @@ DecompressState(dict::Union{Nothing, ZstdDict} = nothing) =
         zeros(Int, HUFTABLE_LOG_MAX + 1),
         zeros(Int, HUFTABLE_LOG_MAX + 1),
         sizehint!(UInt8[], _HUF_MAX_SYMBOLS),
-        Vector{UInt8}(undef, _HUF_MAX_TABLE),
+        Vector{UInt8}(undef, _HUF_MAX_SYMBOLS),
+        Any[nothing for _ in 1:HUFTABLE_LOG_MAX],
+        _new_fse_table(_FSE_MAX_TABLE),
         _new_fse_table(_FSE_MAX_TABLE),
         _new_fse_table(_FSE_MAX_TABLE),
         _new_fse_table(_FSE_MAX_TABLE),
@@ -645,7 +649,7 @@ function read_literals!(data::Vector{UInt8}, pos::Int, limit::Int, state::Decomp
             # Safe to reuse rb_lit1 here: it's only touched later in this same
             # function, in the num_streams == 1 decode branch, well after the
             # Huffman table (and this reader's brief use inside it) is done.
-            ht, hdr_len = read_huffman_description!((@view data[payload_start:payload_end]); scratch_buffers = (state.huf_weights, state.huf_rank_count, state.huf_rank_start, state.huf_nbits_sym1), rb_scratch = state.rb_lit1, fbr_scratch = state.fbr)
+            ht, hdr_len = read_huffman_description!((@view data[payload_start:payload_end]); scratch_buffers = (state.huf_weights, state.huf_rank_count, state.huf_rank_start, state.huf_sorted), rb_scratch = state.rb_lit1, fbr_scratch = state.fbr, fse_scratch = (state.fse_norm, state.fse_occ, state.huf_fse), table_buffers = state.huf_tables)
             state.huffman = ht
             huf_start = payload_start + hdr_len
         end
@@ -818,32 +822,8 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
     rep      = state.rep
     dict     = state.dict_content
     dict_len = length(dict)
-    # Raw pointers to the tables, the output and the literals. The copies below
-    # store through raw pointers; reaching the tables and arrays through their
-    # objects would reload each object's fields after every copy.
-    ll_src = _entry_source(ll_tab)
-    ml_src = _entry_source(ml_tab)
-    of_src = _entry_source(of_tab)
-    outp   = pointer(out)
-    litp   = pointer(literals)
-    # Carry on from where `rb` is; a stream shorter than 8 bytes is zero-padded.
-    seq_data = rb.data
-    len      = length(seq_data)
-    start    = pointer(seq_data)
-    consumed = 8 * (len - rb.pos) - rb.nbits
-    if len ≥ 8
-        bptr = start + (len - 8)
-        bits = ltoh(unsafe_load(Ptr{UInt64}(bptr)))
-    else
-        bptr = start
-        bits = UInt64(0)
-        for j in 0:len - 1
-            bits |= UInt64(unsafe_load(start + j)) << (8j)
-        end
-        consumed += 8 * (8 - len)
-    end
 
-    GC.@preserve ll_tab ml_tab of_tab out literals seq_data @inbounds for i in 1:num_seqs
+    @inbounds for i in 1:num_seqs
         # One packed entry per table carries this state's value baseline, its
         # extra-bit count, and its state transition, so each table is a single load.
         ll_e = _entry_at(ll_src, ll_state)
@@ -896,12 +876,11 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
         wpos - 1 + ll + ml ≤ block_limit || _throw_block_output(wpos - 1 + ll + ml, out_limit)
 
         # Copy ll literal bytes. out and literals are distinct arrays so no overlap is possible.
-        # Always copy the first 16 literal bytes: ll ≤ 16 is the common case,
-        # and an unconditional copy avoids a hard-to-predict branch on ll.
-        vstore(vload(Vec{16, UInt8}, litp + (lit_pos - 1)), outp + (wpos - 1))
-        ll > 16 && _wildcopy16!(outp + (wpos + 15), litp + (lit_pos + 15), ll - 16)
-        wpos    += ll
-        lit_pos += ll
+        if ll > 0
+            GC.@preserve out literals _wildcopy16!(pointer(out, wpos), pointer(literals, lit_pos), ll)
+            wpos    += ll
+            lit_pos += ll
+        end
 
         # Determine actual offset from repeat-offset table
         # of is the raw Offset_Value; 1/2/3 are repeat codes, ≥4 is a new offset.
@@ -985,10 +964,6 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
             wpos += ml
         end
     end
-
-    # Detect if we read past the end of the stream;
-    # signal to caller to discard the bytes decoded from that region.
-    consumed > 64 && _throw_seq_bitstream()
 
     # Publish the repeat offsets once, after the whole block.
     state.rep = rep

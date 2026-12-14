@@ -1,6 +1,8 @@
 using Pkg
 Pkg.activate(@__DIR__)
-Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..", "..")))
+# Julia 1.11+ finds ZstdInflate through [sources] in Project.toml; 1.10 ignores
+# that section and needs it developed into the manifest.
+VERSION < v"1.11" && Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..", "..")))
 Pkg.instantiate()
 
 using ZstdInflate

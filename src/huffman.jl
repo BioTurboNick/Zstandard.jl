@@ -34,74 +34,127 @@ end
 Base.@propagate_inbounds Base.getindex(ht::HuffmanTable, args...) = getindex(ht.decode_table, args...)
 
 # Build a dual-symbol Huffman decode table from a weight array.
-function build_huffman_table!(weights::Vector{UInt8}, max_bits::Int; kwargs...)
+function build_huffman_table!(weights::Vector{UInt8}, max_bits::Int;
+                              table_buffers::Union{Nothing, Vector{Any}} = nothing, kwargs...)
     max_bits > 0 ||
         throw(ArgumentError("zstd: all-zero Huffman weights"))
     max_bits ≤ HUFTABLE_LOG_MAX ||
         throw(ArgumentError("zstd: Huffman table log $max_bits exceeds maximum ($HUFTABLE_LOG_MAX)"))
 
     table_size = 1 << max_bits
-    v = fill(HuffmanTableEntry{max_bits}(), table_size)
+    if table_buffers === nothing
+        v = Vector{HuffmanTableEntry{max_bits}}(undef, table_size)
+    else
+        v = @something(
+            table_buffers[max_bits],
+            table_buffers[max_bits] = Vector{HuffmanTableEntry{max_bits}}(undef, table_size)
+        )
+    end
     # Keep a function barrier between the runtime value and function working on the concrete type
     return build_huffman_table!(v, weights; kwargs...)
 end
 
-function build_huffman_table!(decode_table::AbstractVector{HuffmanTableEntry{L}}, weights::Vector{UInt8};
+function build_huffman_table!(decode_table::DenseVector{HuffmanTableEntry{L}}, weights::Vector{UInt8};
                                scratch_buffers::Union{Nothing, Tuple{AbstractVector{Int}, AbstractVector{Int}, AbstractVector{UInt8}}} = nothing) where L
-    # Pass 1: Populate single-symbol entries for all symbols
+    # The table is indexed by the next L bits of input; each entry holds the
+    # one or two symbols those bits start with.
+    #
+    # Symbols are sorted by weight w, lowest first. A symbol of weight w has a
+    # code n = L - w + 1 bits long, so its entry span is 2^(w-1) consecutive
+    # entries: one for each value of the L - n bits after its code.
+    #
+    # Those bits are the start of the next code, and they count up through
+    # the entry span. So the second symbol also changes only in consecutive
+    # stretches, in the same sorted order: a symbol of weight w2 > n fills
+    # 2^(w2-1-n) entries. The first entries in the entry span, where the next
+    # code is too long to fit, hold just one symbol.
+    #
+    # Each entry span is therefore a few stretches of identical entries,
+    # filled directly. (libzstd's HUF_readDTableX2 does the same.)
     if isa(scratch_buffers, Tuple{AbstractVector{Int}, AbstractVector{Int}, AbstractVector{UInt8}})
-        rank_count = fill!(resize!(scratch_buffers[1], L), 0)
-        next_rank_start = fill!(resize!(scratch_buffers[2], L), 0)
-        nbits_sym1s = resize!(scratch_buffers[3], length(decode_table))
+        weight_end  = fill!(resize!(scratch_buffers[1], L + 1), 0)
+        entry_start = resize!(scratch_buffers[2], L + 1)
+        sorted      = resize!(scratch_buffers[3], length(weights))
     else
-        rank_count = zeros(Int, L)
-        next_rank_start = zeros(Int, L)
-        nbits_sym1s = Vector{UInt8}(undef, length(decode_table))
+        weight_end  = zeros(Int, L + 1)
+        entry_start = Vector{Int}(undef, L + 1)
+        sorted      = Vector{UInt8}(undef, length(weights))
     end
-    for w ∈ weights
-        w > 0 || continue
-        w ≤ L ||
-            throw(ArgumentError("zstd: Huffman weight $w exceeds table log ($L)"))
-        rank_count[w] += 1
-    end
-    # Running total of the entries claimed by each rank. Using for loop to avoid
-    # capturing and boxing `rank_count`.
-    acc = 0
-    for w in 1:(L - 1)
-        acc += rank_count[w] * (1 << (w - 1))
-        next_rank_start[w + 1] = acc
-    end
-    for (i, w) ∈ enumerate(weights)
-        w > 0 || continue
-        sym = UInt8(i - 1)
-        nbits_sym1 = UInt8(L - w + 1)
-        entry = HuffmanTableEntry{L}((sym, 0x00), nbits_sym1, 0x01)
-        start = next_rank_start[w]
-        num_entries = 1 << (w - 1)
-        decode_table[start .+ (1:num_entries)] .= Ref(entry)
-        next_rank_start[w] += num_entries
-    end
+    @inbounds begin
+        for w ∈ weights
+            w > 0 || continue
+            w ≤ L ||
+                throw(ArgumentError("zstd: Huffman weight $w exceeds table log ($L)"))
+            weight_end[w] += 1
+        end
+        # Where each weight starts, in symbols (weight_end, for now) and in table
+        # entries (entry_start; index L + 1 is the end of the table).
+        nsyms = 0
+        nentries = 0
+        for w in 1:L + 1
+            c = w ≤ L ? weight_end[w] : 0
+            weight_end[w] = nsyms
+            entry_start[w] = nentries
+            nsyms += c
+            nentries += c << (w - 1)
+        end
+        nentries ≤ length(decode_table) ||
+            throw(ArgumentError("zstd: invalid Huffman weight sum"))
+        # The symbols in layout order. Afterwards weight_end[w] is where weight w
+        # ends in `sorted`, which is where weight w + 1 starts.
+        for (i, w) ∈ enumerate(weights)
+            w > 0 || continue
+            weight_end[w] += 1
+            sorted[weight_end[w]] = UInt8(i - 1)
+        end
 
-    # Pass 2: Add second symbols where there is room in the entry (i.e., nbits1 + nbits2 ≤ max_bits)
-    # nbits_sym1s snapshots each entry's pass-1 stream_nbits before this pass
-    # starts mutating decode_table -- some entries get looked up (as `j`) both
-    # before and after their own turn in this loop, so a live read from
-    # decode_table itself would sometimes see an already-mutated 2-symbol
-    # entry's combined nbits instead of its original single-symbol value.
-    for i in eachindex(decode_table)
-        nbits_sym1s[i] = decode_table[i].stream_nbits
-    end
-    for (i, entry) ∈ enumerate(decode_table)
-        code = i - 1
-        nbits_remaining = L - entry.stream_nbits
-        nbits_remaining > 0 || continue
-        code2 = (code << entry.stream_nbits) & (length(decode_table) - 1)
-        j = code2 + 1
-        nbits_sym2 = Int(nbits_sym1s[j])
-        nbits_sym2 ≤ nbits_remaining || continue
-        entry2 = decode_table[j]
-        stream_nbits = UInt8(entry.stream_nbits + nbits_sym2)
-        decode_table[i] = HuffmanTableEntry{L}((entry.symbols[1], entry2.symbols[1]), stream_nbits, 0x02)
+        pos = 0
+        k = 1
+        while k ≤ nsyms
+            s1 = sorted[k]
+            w1 = Int(weights[s1 + 1])
+            n1 = L - w1 + 1
+            entry_span = 1 << (w1 - 1)
+            first = pos
+            single = HuffmanTableEntry{L}((s1, 0x00), UInt8(n1), 0x01)
+            # Entries whose next code is longer than the L - n1 bits left.
+            nsingle = w1 == 1 ? entry_span : entry_start[n1 + 1] >> n1
+            for e in pos + 1:pos + nsingle
+                decode_table[e] = single
+            end
+            p = pos + nsingle
+            if w1 > 1
+                for j in weight_end[n1] + 1:nsyms   # the symbols of weight n1 + 1 and up
+                    s2 = sorted[j]
+                    w2 = Int(weights[s2 + 1])
+                    len = 1 << (w2 - 1 - n1)
+                    pair = HuffmanTableEntry{L}((s1, s2), UInt8(n1 + L - w2 + 1), 0x02)
+                    for e in p + 1:p + len
+                        decode_table[e] = pair
+                    end
+                    p += len
+                end
+            end
+            pos += entry_span
+            k += 1
+            # The other symbols of this weight get entry spans laid out the
+            # same, with their own first symbol
+            GC.@preserve decode_table begin
+                t = Ptr{UInt32}(pointer(decode_table))
+                while k ≤ nsyms && weights[sorted[k] + 1] == w1
+                    s = UInt32(sorted[k])
+                    for e in 0:entry_span - 1
+                        unsafe_store!(t, (unsafe_load(t, first + e + 1) & 0xffffff00) | s, pos + e + 1)
+                    end
+                    pos += entry_span
+                    k += 1
+                end
+            end
+        end
+        # Final symbol, if any; has no stored weight.
+        for e in pos + 1:length(decode_table)
+            decode_table[e] = HuffmanTableEntry{L}()
+        end
     end
 
     return HuffmanTable{L, typeof(decode_table)}(decode_table)
@@ -115,7 +168,9 @@ end
 function read_huffman_description!(data::AbstractVector{UInt8};
                                    scratch_buffers::Union{Nothing, Tuple{AbstractVector{UInt8}, AbstractVector{Int}, AbstractVector{Int}, AbstractVector{UInt8}}} = nothing,
                                    rb_scratch::Union{Nothing, ReverseBitReader} = nothing,
-                                   fbr_scratch::Union{Nothing, ForwardBitReader} = nothing)
+                                   fbr_scratch::Union{Nothing, ForwardBitReader} = nothing,
+                                   fse_scratch::Union{Nothing, Tuple{Vector{Int16}, Vector{Int}, FSEDistTable}} = nothing,
+                                   table_buffers::Union{Nothing, Vector{Any}} = nothing)
     length(data) ≥ 1 ||
         throw(ArgumentError("zstd: truncated Huffman table description"))
     headerByte = Int(data[1]) # RFC 8878 §4.2.1.1
@@ -127,7 +182,7 @@ function read_huffman_description!(data::AbstractVector{UInt8};
             throw(ArgumentError("zstd: truncated Huffman table description"))
         view = @view data[2:nbytes + 1]
         br = fbr_scratch !== nothing ? reinit!(fbr_scratch, view) : ForwardBitReader(view)
-        _, table_log = _read_fse_weights!(weights, br, nbytes, rb_scratch)
+        _, table_log = _read_fse_weights!(weights, br, nbytes, rb_scratch, fse_scratch)
     else
         nsyms = headerByte - 127
         nbytes = (nsyms + 1) >> 1
@@ -137,7 +192,7 @@ function read_huffman_description!(data::AbstractVector{UInt8};
         _, table_log = _read_direct_weights!(weights, weightdata, nsyms)
     end
     scratch_buffers !== nothing && (scratch_buffers = scratch_buffers[2:4])
-    ht = build_huffman_table!(weights, table_log; scratch_buffers)
+    ht = build_huffman_table!(weights, table_log; scratch_buffers, table_buffers)
     return ht, nbytes + 1
 end
 
@@ -158,9 +213,16 @@ end
 
 # RFC 8878 §4.2.1.2
 function _read_fse_weights!(weights::Vector{UInt8}, br::ForwardBitReader, byte_limit::Int,
-                             rb_scratch::Union{Nothing, ReverseBitReader} = nothing)
-    al, dist = read_fse_dist!(br, HUFTABLE_LOG_MAX)
-    t = build_fse_table(dist, al, RawSym())
+                             rb_scratch::Union{Nothing, ReverseBitReader} = nothing,
+                             fse_scratch::Union{Nothing, Tuple{Vector{Int16}, Vector{Int}, FSEDistTable}} = nothing)
+    if fse_scratch === nothing
+        al, dist = read_fse_dist!(br, HUFTABLE_LOG_MAX)
+        t = build_fse_table(dist, al, RawSym())
+    else
+        norm, occ, slot = fse_scratch
+        al, dist = read_fse_dist!(br, norm)
+        t = build_fse_table!(dist, al, slot, occ, RawSym())
+    end
 
     pos_after = byte_pos(br)
     n_remain = byte_limit - pos_after + 1
@@ -320,6 +382,10 @@ end
                     b2 = _shl(b2, Int(t2 >> 16)); q2 += Int(t2 >> 24)
                     b3 = _shl(b3, Int(t3 >> 16)); q3 += Int(t3 >> 24)
                     b4 = _shl(b4, Int(t4 >> 16)); q4 += Int(t4 >> 24)
+                    # Keep the four streams scalar; LLVM on Julia 1.12+ was
+                    # vectorizing them with slower instructions
+                    b1 = _opaque(b1); b2 = _opaque(b2)
+                    b3 = _opaque(b3); b4 = _opaque(b4)
                 end
             end
         end

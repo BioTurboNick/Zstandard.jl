@@ -1242,3 +1242,23 @@ end
     end == data
     @test inflate_zstd(c) == data
 end
+
+# ------------------------------------------------------------------
+# The four-stream Huffman loop must stay scalar. LLVM's SLP vectorizer turns it
+# into vector gathers (vpgatherqd) on Julia 1.13 unless the `_opaque` barriers
+# stop it, which halves literal decoding speed. On CPUs without gathers the
+# check passes trivially.
+# ------------------------------------------------------------------
+@testset "Huffman decode loop has no vector gathers" begin
+    state = ZstdInflate.DecompressState()
+    for L in 1:ZstdInflate.HUFTABLE_LOG_MAX
+        HT = ZstdInflate.HuffmanTable{L, Vector{ZstdInflate.HuffmanTableEntry{L}}}
+        io = IOBuffer()
+        code_native(io, ZstdInflate._decode_phase1!,
+                    (typeof(state.huf4.rb4x), HT, Vector{UInt8}, NTuple{4, Int}, NTuple{4, Int});
+                    syntax = :intel, debuginfo = :none)
+        asm = String(take!(io))
+        @test !isempty(asm)
+        @test !occursin("gather", asm)
+    end
+end
