@@ -1,6 +1,6 @@
 name = "ZstdInflate"
 uuid = "357b4dbe-ca3e-425f-8b58-c37fe13fa826"
-version = "0.2.1"
+version = "0.2.2"
 authors = ["Nicholas Bauer <nicholasbauer@outlook.com>"]
 
 [deps]
