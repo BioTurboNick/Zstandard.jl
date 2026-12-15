@@ -495,9 +495,13 @@ function _compressed_block_estimate(data::Vector{UInt8}, pos::Int, block_size::I
     # No sequences section, or a sequence count of zero; literals only.
     (section == block_size || data[pos + section] == 0x00) &&
         return regen, regen
-    return ZSTD_BLOCKSIZE_MAX,
-           min(block_max, regen + _ESTIMATE_RATIO_MAX * block_size + _ESTIMATE_BLOCK_EXTRA)
+    estimate = _sequences_reserve(regen, block_size, block_max)
+    return estimate, estimate
 end
+
+# Estimate how much of the output to reserve.
+@inline _sequences_reserve(regen::Int, block_size::Int, block_max::Int) =
+    min(block_max, regen + _ESTIMATE_RATIO_MAX * block_size + _ESTIMATE_BLOCK_EXTRA)
 
 # Estimate the uncompressed size of a frame from its blocks; returns the position
 # after the last frame's block, or 0 if it stopped early.
@@ -808,6 +812,7 @@ function read_sequences!(data::Vector{UInt8}, pos::Int, limit::Int,
                          out::Vector{UInt8}, wpos::Int, preallocated::Bool,
                          frame_start::Int, out_limit::Int)
     pos > limit && return wpos
+    block_start = pos
 
     # RFC 8878 §3.1.1.3.2
     b0 = Int(data[pos]);  pos += 1
@@ -860,36 +865,46 @@ function read_sequences!(data::Vector{UInt8}, pos::Int, limit::Int,
     # sequence length.
     block_limit = min(out_limit, wpos - 1 + ZSTD_BLOCKSIZE_MAX)
 
-    # When the frame size is unknown the caller has not pre-sized `out`; reserve a
-    # whole block once, here, rather than growing per sequence. Only ever grows; trimmed
-    # at the end.
     if !preallocated
-        need = block_limit + WILDCOPY_SLACK
-        _grow!(out, need)
+        reserve = _sequences_reserve(lit_len, limit - block_start + 1, block_limit - wpos + 1)
+        _grow!(out, wpos - 1 + reserve + WILDCOPY_SLACK)
     end
 
-    # Each table being a union makes this call dynamic due to too many combinations.
-    # The dynamic call leads to boxing of the three Int arguments. By manually type
-    # checking the most common combinations (FFF, FFR, FRF), these calls can be made static.
+    if _block_capacity(out, block_limit) == block_limit
+        return _sequences_by_table(Val(false), ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
+                                   num_seqs, literals, lit_len, state, out, wpos,
+                                   frame_start, block_limit, out_limit)
+    else
+        return _sequences_by_table(Val(true), ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
+                                   num_seqs, literals, lit_len, state, out, wpos,
+                                   frame_start, block_limit, out_limit)
+    end
+end
+
+@inline function _sequences_by_table(grow::Val, ll_tab, of_tab, ml_tab, rb::ReverseBitReader,
+                                     ll_state::Int, of_state::Int, ml_state::Int,
+                                     num_seqs::Int, literals::Vector{UInt8}, lit_len::Int,
+                                     state::DecompressState, out::Vector{UInt8}, wpos::Int,
+                                     frame_start::Int, block_limit::Int, out_limit::Int)
     if ll_tab isa FSEDistTable
         if of_tab isa FSEDistTable && ml_tab isa FSEDistTable
             # Empirically overwhelming case
-            return _run_sequences!(ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
+            return _run_sequences!(grow, ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
                                 num_seqs, literals, lit_len, state, out, wpos,
                                 frame_start, block_limit, out_limit)
         elseif of_tab isa FSEDistTable && ml_tab isa RLEDistTable
-            return _run_sequences!(ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
+            return _run_sequences!(grow, ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
                                 num_seqs, literals, lit_len, state, out, wpos,
                                 frame_start, block_limit, out_limit)
         elseif of_tab isa RLEDistTable && ml_tab isa FSEDistTable
-            return _run_sequences!(ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
+            return _run_sequences!(grow, ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
                                 num_seqs, literals, lit_len, state, out, wpos,
                                 frame_start, block_limit, out_limit)
         end
     end
 
     # Dynamic dispatch for all other combinations
-    return _run_sequences!(ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
+    return _run_sequences!(grow, ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
                            num_seqs, literals, lit_len, state, out, wpos,
                            frame_start, block_limit, out_limit)
 end
@@ -906,6 +921,16 @@ end
     needed > out_limit &&
         throw(ArgumentError("zstd: block output exceeds declared frame content size"))
     throw(ArgumentError("zstd: block decompressed size exceeds maximum (128 KB)"))
+end
+
+@inline _block_capacity(out::Vector{UInt8}, block_limit::Int) =
+    min(block_limit, length(out) - WILDCOPY_SLACK)
+
+@noinline function _grow_block_output(out::Vector{UInt8}, needed::Int,
+                                      block_limit::Int, out_limit::Int)
+    needed > block_limit && _throw_block_output(needed, out_limit)
+    _grow!(out, needed + WILDCOPY_SLACK)
+    return _block_capacity(out, block_limit)
 end
 
 # A reverse bitstream read as an 8-byte window loaded from `ptr`, and how many
@@ -933,11 +958,11 @@ end
 # reach memory.
 #
 # Reference: RFC 8878 §3.1.1.3.2 (decode) and §3.1.1.4 (execute)
-function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
+function _run_sequences!(::Val{GROW}, ll_tab::T1, of_tab::T2, ml_tab::T3,
                          rb::ReverseBitReader, ll_state::Int, of_state::Int, ml_state::Int,
                          num_seqs::Int, literals::Vector{UInt8}, lit_len::Int,
                          state::DecompressState, out::Vector{UInt8}, wpos::Int,
-                         frame_start::Int, block_limit::Int, out_limit::Int) where {T1, T2, T3}
+                         frame_start::Int, block_limit::Int, out_limit::Int) where {GROW, T1, T2, T3}
     lit_pos = 1
     # Repeat offsets and dictionary content are loop-invariant; keeping `rep` in a
     # local tuple avoids a load and store through the mutable state per sequence.
@@ -952,6 +977,7 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
     of_src = _entry_source(of_tab)
     outp   = pointer(out)
     litp   = pointer(literals)
+    capacity = GROW ? _block_capacity(out, block_limit) : block_limit
     # Carry on from where `rb` is; a stream shorter than 8 bytes is zero-padded.
     seq_data = rb.data
     len      = length(seq_data)
@@ -1019,7 +1045,14 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
         # Bounds, in place of the pre-scan the two-pass version used to do. Both are
         # loop-carried compares against values already in registers.
         lit_pos + ll - 1 ≤ lit_len       || _throw_literals_overrun()
-        wpos - 1 + ll + ml ≤ block_limit || _throw_block_output(wpos - 1 + ll + ml, out_limit)
+        if wpos - 1 + ll + ml > capacity
+            if GROW
+                capacity = _grow_block_output(out, wpos - 1 + ll + ml, block_limit, out_limit)
+                outp = pointer(out)
+            else
+                _throw_block_output(wpos - 1 + ll + ml, out_limit)
+            end
+        end
 
         # Copy ll literal bytes. out and literals are distinct arrays so no overlap is possible.
         # Always copy the first 16 literal bytes: ll ≤ 16 is the common case,
@@ -1115,7 +1148,8 @@ function _run_sequences!(ll_tab::T1, of_tab::T2, ml_tab::T3,
     # Remaining literals after the last sequence.
     rem = lit_len - lit_pos + 1
     if rem > 0
-        wpos - 1 + rem ≤ block_limit || _throw_block_output(wpos - 1 + rem, out_limit)
+        wpos - 1 + rem ≤ capacity ||
+            _grow_block_output(out, wpos - 1 + rem, block_limit, out_limit)
         GC.@preserve out literals _wildcopy16!(pointer(out, wpos), pointer(literals, lit_pos), rem)
         wpos += rem
     end
