@@ -399,8 +399,8 @@ function _scan_frames(data::Vector{UInt8}, pos::Int, dict::Union{ZstdDict, Nothi
 end
 
 # Trim significant excess capacity on Julia 1.11 and later, where the capacity
-# of an array is exposed. Trimming copies the output, so only when the waste is
-# over 64 KiB and over _TRIM_RATIO times the output.
+# of an array is exposed. Trimming copies, so we only do it when the waste is large
+# enough to justify the copy.
 const _TRIM_RATIO = 4
 function _trim_capacity!(out::Vector{UInt8})
     @static if VERSION ≥ v"1.11"
