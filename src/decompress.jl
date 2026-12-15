@@ -179,11 +179,14 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
     # Reserve room for the whole output from the frame and block headers, so
     # that concatenated frames do not regrow `out` repeatedly; shrunk to fit at end.
     pos = 1
-    out = sizehint!(UInt8[], _input_output_estimate(data, d) + WILDCOPY_SLACK)
     # One state for every frame in the input. `reset!` inside _decompress_frame!
     # applies the dictionary, so this does not need the dictionary constructor.
     sc = _take_scratch!()
     sc === nothing && (sc = StreamScratch(UInt8[], UInt8[], UInt8[], DecompressState()))
+    # Small inputs first decode into the scratch buffer and copied out to its exact size.
+    small = length(data) ≤ _SMALL_INPUT_MAX
+    out = small ? empty!(sc.out) :
+                  sizehint!(UInt8[], _input_output_estimate(data, d) + WILDCOPY_SLACK)
     try
         while pos ≤ length(data)
             magic = _read_magic(data, pos)
@@ -195,13 +198,26 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
                 throw(ArgumentError("zstd: invalid magic number 0x$(string(magic, base=16))"))
             end
         end
+        if small
+            if length(out) ≤ _SMALL_OUTPUT_COPY_MAX
+                out = copy(out)
+            else
+                # In case small input produces a large output
+                sc = StreamScratch(UInt8[], sc.inbuf, sc.hdrbuf, sc.state)
+            end
+        end
     finally
         _forget_input!(sc.state)
+        empty!(sc.out)
         _give_scratch!(sc)
     end
     _trim_capacity!(out)
     return out
 end
+
+# Size below which the scratch buffer is used for decoding
+const _SMALL_INPUT_MAX = 4 << 10
+const _SMALL_OUTPUT_COPY_MAX = 256 << 10
 
 """
     inflate_zstd(filename::AbstractString; dict = nothing, nthreads = Threads.nthreads()) -> String
