@@ -183,11 +183,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
     # applies the dictionary, so this does not need the dictionary constructor.
     sc = _take_scratch!()
     sc === nothing && (sc = StreamScratch(UInt8[], UInt8[], UInt8[], DecompressState()))
-    # A small input decodes into the scratch's output buffer, which keeps its
-    # capacity from call to call, and its result is copied out at its exact
-    # size: the estimate counts each block at up to 64 times its compressed
-    # size, tens of KiB for a 1 KB result, and allocating that per call costs
-    # more than the copy. (libzstd callers do the same with a scratch buffer.)
+    # Small inputs first decode into the scratch buffer and copied out to its exact size.
     small = length(data) ≤ _SMALL_INPUT_MAX
     out = small ? empty!(sc.out) :
                   sizehint!(UInt8[], _input_output_estimate(data, d) + WILDCOPY_SLACK)
@@ -206,9 +202,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
             if length(out) ≤ _SMALL_OUTPUT_COPY_MAX
                 out = copy(out)
             else
-                # A small input can still decode to a large output (RLE
-                # blocks, say): hand over the buffer itself rather than copy
-                # it, and leave the scratch a fresh one.
+                # In case small input produces a large output
                 sc = StreamScratch(UInt8[], sc.inbuf, sc.hdrbuf, sc.state)
             end
         end
@@ -221,10 +215,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
     return out
 end
 
-# Inputs this small decode into a pooled buffer (see inflate_zstd), and their
-# results are copied out when no longer than _SMALL_OUTPUT_COPY_MAX. Timing a
-# libzstd caller both ways put the input crossover near 4 KiB
-# (test/performance/test_performance.jl).
+# Size below which the scratch buffer is used for decoding
 const _SMALL_INPUT_MAX = 4 << 10
 const _SMALL_OUTPUT_COPY_MAX = 256 << 10
 
