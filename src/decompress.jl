@@ -141,9 +141,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
                 Threads.@spawn Base.acquire(sem) do
                     buf = UInt8[]
                     frame.fcs > 0 && sizehint!(buf, frame.fcs)
-                    # Skippable frames between, if any, only loosen the bound.
-                    frame_end = i < length(frames) ? frames[i + 1].data_start - 1 : length(data)
-                    _decompress_frame!(data, frame.data_start, buf, d; input_end = frame_end)
+                    _decompress_frame!(data, frame.data_start, buf, d)
                     frame_bufs[i] = buf
                 end
             end
@@ -160,12 +158,10 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
     end
 
     # Serial fast-path: nthreads=1, or input has ≤ 1 zstd frame.
-    # One-time hint: for incompressible data compressed ≈ raw size; for
-    # compressible data this underestimates but limits reallocation to O(1)
-    # doublings regardless of frame count.
+    # Reserve room for the whole output from the frame and block headers, so
+    # that concatenated frames do not regrow `out` repeatedly; shrunk to fit at end.
     pos = 1
-    out = UInt8[]
-    sizehint!(out, length(data))
+    out = sizehint!(UInt8[], _input_output_estimate(data, d) + WILDCOPY_SLACK)
     # One state for every frame in the input. `reset!` inside _decompress_frame!
     # applies the dictionary, so this does not need the dictionary constructor.
     frame_state = DecompressState()
@@ -179,6 +175,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
             throw(ArgumentError("zstd: invalid magic number 0x$(string(magic, base=16))"))
         end
     end
+    _trim_capacity!(out)
     return out
 end
 
@@ -401,13 +398,126 @@ function _scan_frames(data::Vector{UInt8}, pos::Int, dict::Union{ZstdDict, Nothi
     return frames, pos
 end
 
+# Trim significant excess capacity on Julia 1.11 and later, where the capacity
+#of an array is exposed.
+function _trim_capacity!(out::Vector{UInt8})
+    @static if VERSION ≥ v"1.11"
+        capacity = length(out.ref.mem) - Base.memoryrefoffset(out.ref) + 1
+        waste = capacity - length(out)
+        waste > max(64 << 10, length(out) >> 2) && sizehint!(out, length(out))
+    end
+    return out
+end
+
+# grow-only with doubling rule
+@inline function _grow!(out::Vector{UInt8}, n::Int)
+    length(out) < n && resize!(out, max(n, 2 * length(out)))
+    return out
+end
+
+# grow-only, exact
+@inline function _reserve!(out::Vector{UInt8}, n::Int)
+    length(out) < n && resize!(out, n)
+    return out
+end
+
+# estimate the uncompressed size of a compressed block; malformed blocks return (-1, -1)
+function _compressed_block_estimate(data::Vector{UInt8}, pos::Int, block_size::Int, block_max::Int)
+    block_size ≥ 1 ||
+        return -1, -1
+    b0 = Int(data[pos])
+    lit_type = b0 & 0x03
+    size_format = (b0 >> 2) & 0x03
+    if lit_type < 2   # raw or RLE literals
+        nbytes = iseven(size_format) ? 1 : size_format == 1 ? 2 : 3
+    else              # Huffman-compressed or treeless literals
+        nbytes = size_format < 2 ? 3 : size_format + 2
+    end
+    nbytes ≤ block_size ||
+        return -1, -1
+    h = 0
+    for i in 0:nbytes-1
+        h |= Int(data[pos + i]) << (8i)
+    end
+    if lit_type < 2
+        regen = iseven(size_format) ? h >> 3 : h >> 4
+        section = nbytes + (lit_type == 0 ? regen : 1)
+    else
+        nbits = nbytes == 3 ? 10 : nbytes == 4 ? 14 : 18
+        mask = (1 << nbits) - 1
+        regen = (h >> 4) & mask
+        section = nbytes + ((h >> (4 + nbits)) & mask)
+    end
+    (regen ≤ block_max && section ≤ block_size) ||
+        return -1, -1
+    # No sequences section, or a sequence count of zero; literals only.
+    (section == block_size || data[pos + section] == 0x00) &&
+        return regen, regen
+    return ZSTD_BLOCKSIZE_MAX,
+           min(block_max, regen + _ESTIMATE_RATIO_MAX * block_size + _ESTIMATE_BLOCK_EXTRA)
+end
+
+# Estimate the uncompressed size of a frame from its blocks; returns the position
+# after the last frame's block, or 0 if it stopped early.
+# TODO: Does that really need two output values?
+function _frame_output_estimate(data::Vector{UInt8}, pos::Int, window_size::Int)
+    block_max = min(ZSTD_BLOCKSIZE_MAX, window_size)
+    output = 0  # estimated output of the blocks so far
+    room = 0    # most room any block so far needs
+    while pos + 2 ≤ length(data)
+        bh = Int(data[pos]) | (Int(data[pos + 1]) << 8) | (Int(data[pos + 2]) << 16)
+        block_type = (bh >> 1) & 0x03
+        block_size = bh >> 3
+        (block_type == 3 || block_size > ZSTD_BLOCKSIZE_MAX) && break
+        payload = pos + 3
+        pos = payload + (block_type == 1 ? 1 : block_size)
+        pos - 1 ≤ length(data) || break
+        if block_type == 2
+            block_room, block_output = _compressed_block_estimate(data, payload, block_size, block_max)
+            block_room ≥ 0 || break
+        else
+            block_room = block_output = block_size
+        end
+        room = max(room, output + block_room)
+        output += block_output
+        bh & 0x01 == 0 || return max(room, output), output, pos
+    end
+    return max(room, output), output, 0
+end
+
+# Estimate the uncompressed size of the input
+function _input_output_estimate(data::Vector{UInt8}, dict::Union{ZstdDict, Nothing})
+    pos = 1
+    output = 0
+    room = 0
+    try
+        while pos + 3 ≤ length(data)
+            magic = _le32(data, pos)
+            if _is_skippable(magic)
+                pos = _skip_frame(data, pos)
+                continue
+            end
+            magic == ZSTD_MAGIC || break
+            window_size, fcs, checksum, pos = _read_frame_header(data, pos + 4, dict)
+            frame_room, frame_output, pos = _frame_output_estimate(data, pos, window_size)
+            if fcs ≥ 0
+                frame_room = frame_output = fcs
+            end
+            room = max(room, output + frame_room)
+            output += frame_output
+            pos == 0 && break
+            pos += checksum ? 4 : 0
+        end
+    catch err
+        err isa ArgumentError || rethrow()
+    end
+    return max(room, output)
+end
+
 # RFC 8878 §3.1.1
-# `input_end` is the last byte of `data` whose decoded output goes into `out`
-# (see the buffer extrapolation below).
 function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
                             dict::Union{ZstdDict, Nothing} = nothing,
-                            scratch::Union{DecompressState, Nothing} = nothing;
-                            input_end::Int = length(data))
+                            scratch::Union{DecompressState, Nothing} = nothing)
     # Magic number (4 bytes, little-endian)
     magic = _read_magic(data, pos)
     magic == ZSTD_MAGIC ||
@@ -425,8 +535,8 @@ function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
     frame_start = length(out)
     # When FCS is known, resize to the exact frame size upfront so that all
     # per-block writes go directly into pre-allocated space — no per-block
-    # resize! needed. When FCS is unknown, rely on the caller's one-time
-    # sizehint! and fall back to per-block resize!.
+    # resize! needed. When FCS is unknown, estimate the size of `out` from
+    # the frame's block headers.
     #
     # out_limit is the last byte position any block may write. Every write
     # path validates against it before touching memory, so a malicious frame
@@ -435,49 +545,15 @@ function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
     preallocated = frame_content_size ≥ 0
     if preallocated
         resize!(out, frame_start + frame_content_size + WILDCOPY_SLACK)
+    else
+        frame_room, _, _ = _frame_output_estimate(data, pos, window_size)
+        _reserve!(out, frame_start + frame_room + WILDCOPY_SLACK)
     end
     out_limit = preallocated ? frame_start + frame_content_size : typemax(Int) - WILDCOPY_SLACK
     wpos = frame_start + 1
-    data_start = pos
 
     # Decode blocks
     while true
-        # With no Frame_Content_Size to size `out` up front, the fallback is
-        # read_sequences!'s per-block resize!, which asks for one block more
-        # than it has. Julia's geometric over-allocation absorbs most of that,
-        # but stepping to 10 MB a block at a time still costs 10 allocations and
-        # 40 MB of copying where knowing the size costs 2 and 9.5 MB.
-        #
-        # Once a block or two has been decoded the frame's own compression ratio
-        # is known, so extrapolate the rest of the buffer from it in one step.
-        # `remaining` counts every byte left up to `input_end`. For serial
-        # decoding that is the end of `data`, which includes bytes belonging to
-        # later frames, but those append to this same `out`, so extrapolating
-        # over all of them estimates the final length rather than overshooting
-        # it. The parallel path gives each frame its own `out`, and so passes
-        # the frame's own end: extrapolating over later frames there would size
-        # every frame's buffer for the rest of the input.
-        #
-        # The guess is only as good as the ratio, and a degenerate opening block
-        # (an RLE block is 128 KB of output from three bytes of input) would
-        # extrapolate to something absurd, so the ratio is clamped. Real data
-        # sits well under the clamp, so it does not bind; input that genuinely
-        # exceeds it merely falls back to growing again, which is what would
-        # have happened anyway. Only ever grows, and read_sequences! keeps its
-        # own resize! as a backstop.
-        if !preallocated
-            produced = wpos - 1 - frame_start
-            consumed = pos - data_start
-            if produced ≥ ZSTD_BLOCKSIZE_MAX && consumed > 0
-                remaining = max(input_end - pos + 1, 0)
-                rest   = min(widemul(remaining, produced) ÷ consumed,
-                             widemul(remaining, _GROWTH_RATIO_CLAMP))
-                target = frame_start + produced +
-                         Int(min(rest, typemax(Int) ÷ 4)) + WILDCOPY_SLACK
-                length(out) < target && resize!(out, target)
-            end
-        end
-
         length(data) ≥ pos + 2 ||
             throw(ArgumentError("zstd: truncated block header"))
         # Block header is 3 bytes
@@ -538,8 +614,7 @@ function _apply_block!(block_type::Int, data::Vector{UInt8}, pos::Int, block_siz
             throw(ArgumentError("zstd: truncated raw block"))
         wpos - 1 + block_size ≤ out_limit ||
             throw(ArgumentError("zstd: block output exceeds declared frame content size"))
-        preallocated ||
-            resize!(out, wpos - 1 + block_size)
+        preallocated || _grow!(out, wpos - 1 + block_size)
         GC.@preserve out data Base.memcpy(pointer(out, wpos), pointer(data, pos), block_size)
         return wpos + block_size
     elseif block_type == 1  # RLE: 1-byte payload repeated block_size times
@@ -547,8 +622,7 @@ function _apply_block!(block_type::Int, data::Vector{UInt8}, pos::Int, block_siz
             throw(ArgumentError("zstd: truncated RLE block"))
         wpos - 1 + block_size ≤ out_limit ||
             throw(ArgumentError("zstd: block output exceeds declared frame content size"))
-        preallocated ||
-            resize!(out, wpos - 1 + block_size)
+        preallocated || _grow!(out, wpos - 1 + block_size)
         fill!(view(out, wpos:wpos + block_size - 1), data[pos])
         return wpos + block_size
     elseif block_type == 2  # compressed
@@ -577,9 +651,7 @@ function _decompress_block!(data::Vector{UInt8}, pos::Int, block_size::Int, stat
         lit_len = length(literals) - WILDCOPY_SLACK
         wpos - 1 + lit_len ≤ out_limit ||
             throw(ArgumentError("zstd: block output exceeds declared frame content size"))
-        if !preallocated
-            resize!(out, wpos - 1 + lit_len + WILDCOPY_SLACK)
-        end
+        preallocated || _grow!(out, wpos - 1 + lit_len + WILDCOPY_SLACK)
         GC.@preserve out literals _wildcopy16!(pointer(out, wpos), pointer(literals, 1), lit_len)
         return wpos + lit_len
     else
@@ -751,7 +823,7 @@ function read_sequences!(data::Vector{UInt8}, pos::Int, limit::Int,
     # at the end.
     if !preallocated
         need = block_limit + WILDCOPY_SLACK
-        length(out) < need && resize!(out, need)
+        _grow!(out, need)
     end
 
     # Each table being a union makes this call dynamic due to too many combinations.
