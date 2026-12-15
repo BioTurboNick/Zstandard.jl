@@ -499,9 +499,7 @@ function _compressed_block_estimate(data::Vector{UInt8}, pos::Int, block_size::I
     return estimate, estimate
 end
 
-# What a block with sequences reserves of `out` before decoding: an estimate of
-# its output, at most `block_max`. A block that outgrows it grows `out` as it
-# goes (_grow_block_output).
+# Estimate how much of the output to reserve.
 @inline _sequences_reserve(regen::Int, block_size::Int, block_max::Int) =
     min(block_max, regen + _ESTIMATE_RATIO_MAX * block_size + _ESTIMATE_BLOCK_EXTRA)
 
@@ -867,19 +865,11 @@ function read_sequences!(data::Vector{UInt8}, pos::Int, limit::Int,
     # sequence length.
     block_limit = min(out_limit, wpos - 1 + ZSTD_BLOCKSIZE_MAX)
 
-    # When the frame size is unknown the caller has not pre-sized `out`; reserve
-    # what this block is estimated to produce, as the frame's estimate assumed. A
-    # block that produces more grows `out` from inside the loop. Only ever grows;
-    # trimmed at the end.
     if !preallocated
         reserve = _sequences_reserve(lit_len, limit - block_start + 1, block_limit - wpos + 1)
         _grow!(out, wpos - 1 + reserve + WILDCOPY_SLACK)
     end
 
-    # A block that `out` already has room for to its limit runs the loop with a
-    # fixed limit; only one that may outrun its reservation, typically the last
-    # block of a frame without a content size, runs the loop that can grow `out`
-    # part way, whose changing capacity and pointer cost it registers.
     if _block_capacity(out, block_limit) == block_limit
         return _sequences_by_table(Val(false), ll_tab, of_tab, ml_tab, rb, ll_state, of_state, ml_state,
                                    num_seqs, literals, lit_len, state, out, wpos,
@@ -891,9 +881,6 @@ function read_sequences!(data::Vector{UInt8}, pos::Int, limit::Int,
     end
 end
 
-# Each table being a union makes this call dynamic due to too many combinations.
-# The dynamic call leads to boxing of the three Int arguments. By manually type
-# checking the most common combinations (FFF, FFR, FRF), these calls can be made static.
 @inline function _sequences_by_table(grow::Val, ll_tab, of_tab, ml_tab, rb::ReverseBitReader,
                                      ll_state::Int, of_state::Int, ml_state::Int,
                                      num_seqs::Int, literals::Vector{UInt8}, lit_len::Int,
@@ -936,15 +923,9 @@ end
     throw(ArgumentError("zstd: block decompressed size exceeds maximum (128 KB)"))
 end
 
-# The last position of `out` a block may write without growing it: its length
-# less the wildcopy slack, and never past the block's own limit.
 @inline _block_capacity(out::Vector{UInt8}, block_limit::Int) =
     min(block_limit, length(out) - WILDCOPY_SLACK)
 
-# A block needs `out` to reach `needed`, past what it reserved. Throw if that is
-# past the block's limit; otherwise grow `out`, at least doubling it, and
-# return the new capacity. Growing moves `out`, so the caller must take its
-# pointer again.
 @noinline function _grow_block_output(out::Vector{UInt8}, needed::Int,
                                       block_limit::Int, out_limit::Int)
     needed > block_limit && _throw_block_output(needed, out_limit)
@@ -996,8 +977,6 @@ function _run_sequences!(::Val{GROW}, ll_tab::T1, of_tab::T2, ml_tab::T3,
     of_src = _entry_source(of_tab)
     outp   = pointer(out)
     litp   = pointer(literals)
-    # How far `out` reaches now. Without GROW that is the block's limit; with it,
-    # a block that outruns it grows `out`.
     capacity = GROW ? _block_capacity(out, block_limit) : block_limit
     # Carry on from where `rb` is; a stream shorter than 8 bytes is zero-padded.
     seq_data = rb.data
