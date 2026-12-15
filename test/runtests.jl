@@ -1337,7 +1337,6 @@ end
     # (room, output) for a frame's blocks.
     estimate(frame) = ZstdInflate._frame_output_estimate(frame, first_block(frame),
                                                          first(ZstdInflate._read_frame_header(frame, 5, nothing)))[1:2]
-    B = ZstdInflate.ZSTD_BLOCKSIZE_MAX
 
     # Raw blocks count exactly.
     rnd = rand(Xoshiro(7), UInt8, 300_000)
@@ -1355,19 +1354,21 @@ end
     @test estimate(lits) == (5, 5)
     @test inflate_zstd(lits) == fill(0x61, 5)
 
-    # A compressed block with sequences needs room for a whole block, and is
-    # taken to produce its literals plus at most 64 times its size plus 4 KiB.
+    # A compressed block with sequences is taken to produce its literals plus
+    # at most 64 times its size plus 4 KiB, and reserves just that: a block
+    # that produces more grows the output as it decodes (tested below).
     bsize = 10
+    E = 5 + 64 * bsize + 4096
     seqs = vcat(UInt8[5 << 3], fill(0x61, 5), UInt8[0x01], zeros(UInt8, 3))  # 1 sequence
     forged = vcat(hdr, header(bsize, 2, 1), seqs)
-    @test estimate(forged) == (B, 5 + 64 * bsize + 4096)
+    @test estimate(forged) == (E, E)
 
     # Room covers the last such block on top of what the blocks before it produce.
     raw_size = 130_000
     two = vcat(hdr, header(bsize, 2, 0), seqs, header(raw_size, 0, 1), zeros(UInt8, raw_size))
-    @test estimate(two) == (5 + 64 * bsize + 4096 + raw_size, 5 + 64 * bsize + 4096 + raw_size)
+    @test estimate(two) == (E + raw_size, E + raw_size)
     two = vcat(hdr, header(raw_size, 0, 0), zeros(UInt8, raw_size), header(bsize, 2, 1), seqs)
-    @test estimate(two) == (raw_size + B, raw_size + 5 + 64 * bsize + 4096)
+    @test estimate(two) == (raw_size + E, raw_size + E)
 
     # Truncated and reserved headers end the estimate quietly; decoding reports them.
     @test estimate(forged[1:end-1]) == (0, 0)
@@ -1380,8 +1381,39 @@ end
     # The whole-input estimate adds up frames, counting declared sizes exactly.
     @test ZstdInflate._input_output_estimate(vcat(frame, lits, compress(rnd)), nothing) ==
           2 * length(rnd) + 5
-    @test ZstdInflate._input_output_estimate(vcat(lits, forged), nothing) == 5 + B
+    @test ZstdInflate._input_output_estimate(vcat(lits, forged), nothing) == 5 + E
     @test ZstdInflate._input_output_estimate(UInt8[0x00, 0x01], nothing) == 0
+
+    # One sequence that grows the output far past the block's reservation, in
+    # the middle of the block. The literals section is one raw literal 'a';
+    # all three sequence tables are RLE (literal length code 1 = 1 byte,
+    # offset code 2 with extra bits 0 = offset 1, match length code 52 =
+    # 65539 + 16 extra bits), so the bitstream holds only extra bits:
+    # 2 for the offset and 16 for the match length, under a sentinel bit.
+    function one_long_match(ml_extra)
+        v = ((1 << 18) | ml_extra) << 5
+        UInt8[0x08, 0x61,               # raw literals: 1 byte, 'a'
+              0x01, 0x54,               # 1 sequence; LL, OF, ML all RLE
+              0x01, 0x02, 0x34,         # RLE symbols: LL 1, OF 2, ML 52
+              v & 0xff, (v >> 8) & 0xff, v >> 16]
+    end
+    blk = one_long_match(0)
+    grows = vcat(hdr, header(length(blk), 2, 1), blk)
+    @test estimate(grows)[1] < 65_540
+    @test inflate_zstd(grows) == fill(0x61, 1 + 65_539)
+
+    # A block that would produce more than 128 KiB is still refused, now from
+    # where it grows the output.
+    blk = one_long_match(0xffff)
+    too_big = vcat(hdr, header(length(blk), 2, 1), blk)
+    err = try inflate_zstd(too_big); nothing catch e; e end
+    @test err isa ArgumentError && occursin("exceeds maximum", err.msg)
+
+    # And one that outruns its frame's declared content size is refused too.
+    # FHD 0x20: single segment, 1-byte Frame_Content_Size of 200.
+    blk = one_long_match(0)
+    short_fcs = vcat(UInt8[0x28, 0xb5, 0x2f, 0xfd, 0x20, 200], header(length(blk), 2, 1), blk)
+    @test_throws ArgumentError inflate_zstd(short_fcs)
 
     # Output far beyond the estimate (ratio well over 64) grows as it decodes.
     zeros_then_text = vcat(zeros(UInt8, 3_000_000), Vector{UInt8}(long_string), zeros(UInt8, 1_000_000))
