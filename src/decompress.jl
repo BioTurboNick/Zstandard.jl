@@ -159,8 +159,7 @@ function inflate_zstd(data::Vector{UInt8}; dict::Union{ZstdDict,Nothing} = nothi
 
     # Serial fast-path: nthreads=1, or input has ≤ 1 zstd frame.
     # Reserve room for the whole output from the frame and block headers, so
-    # that concatenated frames do not regrow `out` frame after frame;
-    # _decompress_frame! then sizes `out` for each frame within that room.
+    # that concatenated frames do not regrow `out` repeatedly; shrunk to fit at end.
     pos = 1
     out = sizehint!(UInt8[], _input_output_estimate(data, d) + WILDCOPY_SLACK)
     # One state for every frame in the input. `reset!` inside _decompress_frame!
@@ -399,11 +398,8 @@ function _scan_frames(data::Vector{UInt8}, pos::Int, dict::Union{ZstdDict, Nothi
     return frames, pos
 end
 
-# Give back the capacity of `out` past its length when that is a lot of memory:
-# the estimates behind it reserve a whole block for a block that may produce a
-# few bytes, and doubling can overshoot. Shrinking copies the output, so it is
-# left alone when the waste is under 64 KiB or under a quarter of the output.
-# Julia 1.10 does not expose an array's capacity; there `out` is left as is.
+# Trim significant excess capacity on Julia 1.11 and later, where the capacity
+#of an array is exposed.
 function _trim_capacity!(out::Vector{UInt8})
     @static if VERSION ≥ v"1.11"
         capacity = length(out.ref.mem) - Base.memoryrefoffset(out.ref) + 1
@@ -413,32 +409,22 @@ function _trim_capacity!(out::Vector{UInt8})
     return out
 end
 
-# Make `out` at least `n` bytes long, at least doubling it when it has to grow,
-# so that growing a block at a time costs O(output) copying in all. Never
-# shrinks it.
+# grow-only with doubling rule
 @inline function _grow!(out::Vector{UInt8}, n::Int)
     length(out) < n && resize!(out, max(n, 2 * length(out)))
     return out
 end
 
-# Make `out` at least `n` bytes long, growing it only as far as needed. Never
-# shrinks it: shrinking would throw away room sized for the rest of the frame.
+# grow-only, exact
 @inline function _reserve!(out::Vector{UInt8}, n::Int)
     length(out) < n && resize!(out, n)
     return out
 end
 
-# For the compressed block whose payload is data[pos:pos+block_size-1], return
-# (room, output): how much of `out` decoding it reserves, and an estimate of
-# what it produces. Reads the literals section header and the sequence count
-# (RFC 8878 §3.1.1.3.1, §3.1.1.3.2). A block of literals alone produces exactly
-# its literals and reserves just that. A block with sequences reserves a whole
-# block (read_sequences! does), and is taken to produce its literals plus
-# _ESTIMATE_RATIO_MAX times its compressed size plus _ESTIMATE_BLOCK_EXTRA, at
-# most `block_max`; the cap keeps forged headers from claiming gigabytes from a
-# few bytes. Returns (-1, -1) for anything malformed, which decoding reports.
+# estimate the uncompressed size of a compressed block; malformed blocks return (-1, -1)
 function _compressed_block_estimate(data::Vector{UInt8}, pos::Int, block_size::Int, block_max::Int)
-    block_size ≥ 1 || return -1, -1
+    block_size ≥ 1 ||
+        return -1, -1
     b0 = Int(data[pos])
     lit_type = b0 & 0x03
     size_format = (b0 >> 2) & 0x03
@@ -447,7 +433,8 @@ function _compressed_block_estimate(data::Vector{UInt8}, pos::Int, block_size::I
     else              # Huffman-compressed or treeless literals
         nbytes = size_format < 2 ? 3 : size_format + 2
     end
-    nbytes ≤ block_size || return -1, -1
+    nbytes ≤ block_size ||
+        return -1, -1
     h = 0
     for i in 0:nbytes-1
         h |= Int(data[pos + i]) << (8i)
@@ -461,21 +448,18 @@ function _compressed_block_estimate(data::Vector{UInt8}, pos::Int, block_size::I
         regen = (h >> 4) & mask
         section = nbytes + ((h >> (4 + nbits)) & mask)
     end
-    (regen ≤ block_max && section ≤ block_size) || return -1, -1
-    # No sequences section, or a sequence count of zero: literals only.
-    (section == block_size || data[pos + section] == 0x00) && return regen, regen
+    (regen ≤ block_max && section ≤ block_size) ||
+        return -1, -1
+    # No sequences section, or a sequence count of zero; literals only.
+    (section == block_size || data[pos + section] == 0x00) &&
+        return regen, regen
     return ZSTD_BLOCKSIZE_MAX,
            min(block_max, regen + _ESTIMATE_RATIO_MAX * block_size + _ESTIMATE_BLOCK_EXTRA)
 end
 
-# Estimate a frame's output from its blocks, starting at its first block header
-# (`pos`), and return (room, output): how long `out` must be, past the frame's
-# start, for decoding never to grow it, and an estimate of what the frame
-# produces. Raw and RLE blocks produce exactly their size, compressed blocks as
-# _compressed_block_estimate says; room covers each block's reservation on top
-# of what the blocks before it are estimated to produce. Reads only headers,
-# and stops quietly at anything malformed, which decoding reports. Also
-# returns the position after the frame's last block, or 0 if it stopped early.
+# Estimate the uncompressed size of a frame from its blocks; returns the position
+# after the last frame's block, or 0 if it stopped early.
+# TODO: Does that really need two output values?
 function _frame_output_estimate(data::Vector{UInt8}, pos::Int, window_size::Int)
     block_max = min(ZSTD_BLOCKSIZE_MAX, window_size)
     output = 0  # estimated output of the blocks so far
@@ -501,11 +485,7 @@ function _frame_output_estimate(data::Vector{UInt8}, pos::Int, window_size::Int)
     return max(room, output), output, 0
 end
 
-# Estimate what all of `data` decodes to, frame by frame from the frame and
-# block headers, and return how long `out` must be for decoding it never to
-# grow: every frame's estimated output plus the last frame's room. A frame
-# with a Frame_Content_Size counts as exactly that. Stops quietly at anything
-# malformed, which decoding reports.
+# Estimate the uncompressed size of the input
 function _input_output_estimate(data::Vector{UInt8}, dict::Union{ZstdDict, Nothing})
     pos = 1
     output = 0
@@ -555,10 +535,8 @@ function _decompress_frame!(data::Vector{UInt8}, pos::Int, out::Vector{UInt8},
     frame_start = length(out)
     # When FCS is known, resize to the exact frame size upfront so that all
     # per-block writes go directly into pre-allocated space — no per-block
-    # resize! needed. When FCS is unknown, size `out` from the frame's block
-    # headers instead (_frame_output_estimate). Each block still makes room for
-    # itself before writing (_grow!), which costs nothing unless the frame
-    # outruns its estimate, and then doubles `out`.
+    # resize! needed. When FCS is unknown, estimate the size of `out` from
+    # the frame's block headers.
     #
     # out_limit is the last byte position any block may write. Every write
     # path validates against it before touching memory, so a malicious frame
